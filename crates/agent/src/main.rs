@@ -24,8 +24,12 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    csess_agent::init_tracing();
     let opts = Opts::parse();
+    csess_agent::init_tracing(if matches!(opts.cmd, Cmd::Daemon { .. }) {
+        "info"
+    } else {
+        "warn"
+    });
     match opts.cmd {
         Cmd::Daemon { node_name } => daemon(&opts.client, node_name).await,
         Cmd::Cli(cmd) => cli::run(cmd, &opts.client).await,

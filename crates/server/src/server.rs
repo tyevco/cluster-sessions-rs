@@ -27,7 +27,15 @@ use crate::blob_store::{CheckpointPart, Store, checkpoint_key, chunk_key};
 use crate::catalog::{Catalog, CatalogError, CheckpointBlobs, ChunkCommit, Placement, place_chunk};
 
 /// Lines of transcript returned by `GET /v1/sessions/{id}`.
+/// Transcript lines `GET /v1/sessions/{id}` returns by default, and at most
+/// (`?tail=N`).
 const TAIL_LINES: usize = 10;
+const MAX_TAIL_LINES: usize = 200;
+
+#[derive(Debug, serde::Deserialize)]
+struct DetailQuery {
+    tail: Option<usize>,
+}
 
 pub struct AppState {
     pub token: String,
@@ -353,7 +361,9 @@ async fn list_sessions(
 async fn session_detail(
     State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
+    Query(dq): Query<DetailQuery>,
 ) -> ApiResult<Json<SessionDetail>> {
+    let want = dq.tail.unwrap_or(TAIL_LINES).min(MAX_TAIL_LINES);
     let (record, pod_history, chunks, checkpoints) = {
         let cat = state.catalog();
         let record = cat.get(&session_id)?.ok_or(ApiError::NotFound)?;
@@ -383,11 +393,11 @@ async fn session_detail(
             .collect();
         chunk_lines.append(&mut lines);
         lines = chunk_lines;
-        if lines.len() >= TAIL_LINES {
+        if lines.len() >= want {
             break;
         }
     }
-    let tail = lines.split_off(lines.len().saturating_sub(TAIL_LINES));
+    let tail = lines.split_off(lines.len().saturating_sub(want));
 
     Ok(Json(SessionDetail {
         record,

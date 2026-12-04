@@ -13,7 +13,7 @@ struct Opts {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    csess_agent::init_tracing();
+    csess_agent::init_tracing("warn");
     let opts = Opts::parse();
     cli::run(opts.cmd, &opts.client).await
 }
