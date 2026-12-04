@@ -4,24 +4,27 @@
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use cluster_sessions_proto::api::{MAX_CHUNK_BYTES, headers};
+use cluster_sessions_proto::api::{
+    MAX_CHUNK_BYTES, PART_META, PART_PATCH, PART_UNTRACKED, headers,
+};
 use cluster_sessions_proto::paths::is_uuid;
 use cluster_sessions_proto::transcript::SessionMetaUpdate;
 use cluster_sessions_proto::{
-    ChunkAck, HandshakeRequest, HandshakeResponse, SessionDetail, SessionQuery, SessionRecord,
+    ChunkAck, DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES, GitCheckpoint,
+    HandshakeRequest, HandshakeResponse, SessionDetail, SessionQuery, SessionRecord,
 };
 use object_store::{ObjectStoreExt, PutPayload};
 use sha2::{Digest, Sha256};
 
-use crate::blob_store::{Store, chunk_key};
-use crate::catalog::{Catalog, CatalogError, ChunkCommit, Placement, place_chunk};
+use crate::blob_store::{CheckpointPart, Store, checkpoint_key, chunk_key};
+use crate::catalog::{Catalog, CatalogError, CheckpointBlobs, ChunkCommit, Placement, place_chunk};
 
 /// Lines of transcript returned by `GET /v1/sessions/{id}`.
 const TAIL_LINES: usize = 10;
@@ -59,7 +62,12 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/sessions/{id}/chunks",
             post(upload_chunk).layer(DefaultBodyLimit::max(MAX_CHUNK_BYTES as usize)),
         )
-        .route("/sessions/{id}/checkpoint", post(not_implemented))
+        .route(
+            "/sessions/{id}/checkpoint",
+            post(upload_checkpoint).layer(DefaultBodyLimit::max(
+                (DEFAULT_MAX_PATCH_BYTES + DEFAULT_MAX_UNTRACKED_BYTES) as usize + 1024 * 1024,
+            )),
+        )
         .route("/sessions/{id}/restore", post(not_implemented))
         .layer(middleware::from_fn_with_state(state.clone(), require_token));
 
@@ -241,6 +249,100 @@ async fn upload_chunk(
     Ok(Json(ChunkAck { offset }))
 }
 
+/// `POST /v1/sessions/{id}/checkpoint`: the meta part plus optional blobs.
+async fn upload_checkpoint(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+    mut form: Multipart,
+) -> ApiResult<StatusCode> {
+    if !is_uuid(&session_id) {
+        return Err(bad("session id is not a UUID"));
+    }
+    let (mut meta, mut patch, mut untracked) = (None, None, None);
+    while let Some(field) = form
+        .next_field()
+        .await
+        .map_err(|e| bad(format!("bad form: {e}")))?
+    {
+        let name = field.name().unwrap_or_default().to_owned();
+        let data = field
+            .bytes()
+            .await
+            .map_err(|e| bad(format!("bad form part {name}: {e}")))?;
+        match name.as_str() {
+            PART_META => {
+                meta = Some(
+                    serde_json::from_slice::<GitCheckpoint>(&data)
+                        .map_err(|e| bad(format!("bad checkpoint meta: {e}")))?,
+                )
+            }
+            PART_PATCH => patch = Some(data),
+            PART_UNTRACKED => untracked = Some(data),
+            _ => {}
+        }
+    }
+    let meta = meta.ok_or_else(|| bad("missing the meta part"))?;
+    if meta.session_id != session_id {
+        return Err(bad("meta is for another session"));
+    }
+    for (part, blob, declared, cap) in [
+        (
+            PART_PATCH,
+            &patch,
+            meta.patch_bytes,
+            DEFAULT_MAX_PATCH_BYTES,
+        ),
+        (
+            PART_UNTRACKED,
+            &untracked,
+            meta.untracked_bytes,
+            DEFAULT_MAX_UNTRACKED_BYTES,
+        ),
+    ] {
+        let len = blob.as_ref().map_or(0, |b| b.len() as u64);
+        if len != declared {
+            return Err(bad(format!("{part} is {len} bytes, meta says {declared}")));
+        }
+        if len > cap {
+            return Err(bad(format!("{part} is over its {cap} byte cap")));
+        }
+        if blob
+            .as_ref()
+            .is_some_and(|b| !b.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]))
+        {
+            return Err(bad(format!("{part} is not zstd")));
+        }
+    }
+    // Refuse before storing anything for a session the catalog doesn't know.
+    if state.catalog().get(&session_id)?.is_none() {
+        return Err(ApiError::NotFound);
+    }
+
+    let mut blobs = CheckpointBlobs::default();
+    for (blob, part, slot) in [
+        (patch, CheckpointPart::Patch, &mut blobs.patch_key),
+        (
+            untracked,
+            CheckpointPart::Untracked,
+            &mut blobs.untracked_key,
+        ),
+    ] {
+        if let Some(data) = blob.filter(|b| !b.is_empty()) {
+            let key = checkpoint_key(&session_id, meta.taken_at, part);
+            state
+                .store
+                .put(&key.as_str().into(), PutPayload::from_bytes(data))
+                .await?;
+            *slot = Some(key);
+        }
+    }
+    if !state.catalog().add_checkpoint(&meta, &blobs)? {
+        return Err(ApiError::NotFound);
+    }
+    tracing::info!(session = %session_id, head = ?meta.head_commit, dirty = meta.is_dirty(), truncated = meta.truncated, "checkpoint");
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn list_sessions(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SessionQuery>,
@@ -252,12 +354,17 @@ async fn session_detail(
     State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
 ) -> ApiResult<Json<SessionDetail>> {
-    let (record, pod_history, chunks) = {
+    let (record, pod_history, chunks, checkpoints) = {
         let cat = state.catalog();
         let record = cat.get(&session_id)?.ok_or(ApiError::NotFound)?;
         let history = cat.pod_history(&session_id)?;
         let chunks = cat.chunks(&session_id, record.offset.generation)?;
-        (record, history, chunks)
+        let checkpoints = cat
+            .checkpoints(&session_id)?
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        (record, history, chunks, checkpoints)
     };
 
     // Read chunks from the end until there are enough lines for the tail.
@@ -284,7 +391,7 @@ async fn session_detail(
 
     Ok(Json(SessionDetail {
         record,
-        checkpoints: Vec::new(),
+        checkpoints,
         pod_history,
         tail,
     }))

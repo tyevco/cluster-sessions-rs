@@ -8,20 +8,25 @@
 //!
 //! The daemon syncs a file ~1.5 s after it last changed, and rescans every
 //! transcript every 30 s in case a watch event was missed.
+//!
+//! Once a session's working directory is known (from its transcript lines),
+//! it also gets a git checkpoint ([`crate::git_snap`]): one right away, then
+//! at most every `checkpoint_every` while the transcript keeps growing.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use cluster_sessions_proto::api::headers;
+use cluster_sessions_proto::api::{PART_META, PART_PATCH, PART_UNTRACKED, headers};
 use cluster_sessions_proto::paths::session_id_of;
-use cluster_sessions_proto::transcript::complete_prefix_len;
+use cluster_sessions_proto::transcript::{SessionMetaUpdate, complete_prefix_len};
 use cluster_sessions_proto::{BackupOffset, ChunkAck, HandshakeRequest, HandshakeResponse};
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 
+use crate::git_snap::{self, Limits};
 use crate::scan::scan_transcripts;
 
 #[derive(Debug, Clone)]
@@ -36,6 +41,8 @@ pub struct TailerConfig {
     pub max_chunk: u64,
     pub debounce: Duration,
     pub rescan_every: Duration,
+    pub checkpoint_every: Duration,
+    pub limits: Limits,
 }
 
 impl TailerConfig {
@@ -49,6 +56,8 @@ impl TailerConfig {
             max_chunk: 4 * 1024 * 1024,
             debounce: Duration::from_millis(1500),
             rescan_every: Duration::from_secs(30),
+            checkpoint_every: Duration::from_secs(300),
+            limits: Limits::default(),
         }
     }
 }
@@ -58,6 +67,24 @@ struct FileState {
     session_id: String,
     encoded_cwd: String,
     offset: BackupOffset,
+    /// The session's working directory, from its latest transcript lines.
+    cwd: Option<String>,
+    last_checkpoint: Option<Instant>,
+    /// Lines were backed up since the last checkpoint.
+    grown: bool,
+}
+
+impl FileState {
+    fn new(session_id: String, encoded_cwd: String, offset: BackupOffset) -> Self {
+        Self {
+            session_id,
+            encoded_cwd,
+            offset,
+            cwd: None,
+            last_checkpoint: None,
+            grown: false,
+        }
+    }
 }
 
 pub struct Tailer {
@@ -127,14 +154,17 @@ impl Tailer {
             if f.transcript.len < offset.acked_offset {
                 offset = next_generation(offset);
             }
-            self.files.insert(
-                f.path,
-                FileState {
-                    session_id: f.transcript.session_id,
-                    encoded_cwd: f.transcript.encoded_cwd,
-                    offset,
-                },
-            );
+            let mut state =
+                FileState::new(f.transcript.session_id, f.transcript.encoded_cwd, offset);
+            // After a restart, learn the working directory from what is
+            // already on disk, so the session gets a fresh checkpoint.
+            // Only recent sessions: old transcripts are never cleaned up, and
+            // a restart should not checkpoint hundreds of finished ones.
+            if modified_within(&f.path, Duration::from_secs(3600)) {
+                state.cwd = last_cwd(&f.path);
+                state.grown = state.cwd.is_some();
+            }
+            self.files.insert(f.path, state);
         }
         tracing::info!(transcripts = self.files.len(), "handshake done");
         Ok(())
@@ -157,9 +187,89 @@ impl Tailer {
         let Some(mut state) = self.state_for(path) else {
             return Ok(());
         };
-        let result = self.upload_pending(path, &mut state).await;
+        let mut result = self.upload_pending(path, &mut state).await;
+        if result.is_ok() {
+            result = self.checkpoint(&mut state, false).await.map(|_| ());
+        }
         self.files.insert(path.to_owned(), state);
         result
+    }
+
+    /// Backs up `path` and takes a checkpoint now, whatever the timers say.
+    /// `Ok(false)` when there is nothing to checkpoint (no working directory
+    /// known yet, or it is not in a git repo).
+    pub async fn snapshot_now(&mut self, path: &Path) -> anyhow::Result<bool> {
+        let Some(mut state) = self.state_for(path) else {
+            anyhow::bail!("{} is not a session transcript", path.display());
+        };
+        if state.cwd.is_none() {
+            state.cwd = last_cwd(path);
+        }
+        let synced = self.upload_pending(path, &mut state).await;
+        let taken = match synced {
+            Ok(()) => self.checkpoint(&mut state, true).await,
+            Err(e) => Err(e),
+        };
+        self.files.insert(path.to_owned(), state);
+        taken
+    }
+
+    /// Takes and uploads a checkpoint when one is due (or `force`). Returns
+    /// whether one was stored.
+    async fn checkpoint(&self, state: &mut FileState, force: bool) -> anyhow::Result<bool> {
+        let Some(cwd) = state.cwd.clone() else {
+            return Ok(false);
+        };
+        let due = state.grown
+            && state
+                .last_checkpoint
+                .is_none_or(|t| t.elapsed() >= self.cfg.checkpoint_every);
+        if !(force || due) {
+            return Ok(false);
+        }
+        let (id, limits) = (state.session_id.clone(), self.cfg.limits);
+        let snap =
+            tokio::task::spawn_blocking(move || git_snap::take(&id, Path::new(&cwd), limits))
+                .await??;
+        let Some(snap) = snap else {
+            // Not a git repo: nothing to retry until the transcript grows again.
+            state.last_checkpoint = Some(Instant::now());
+            state.grown = false;
+            return Ok(false);
+        };
+        if snap.meta.truncated {
+            tracing::warn!(session = %state.session_id, "checkpoint over its size caps; uncommitted work left out");
+        }
+        let mut form = reqwest::multipart::Form::new().part(
+            PART_META,
+            reqwest::multipart::Part::bytes(serde_json::to_vec(&snap.meta)?)
+                .mime_str("application/json")?,
+        );
+        if let Some(p) = snap.patch {
+            form = form.part(PART_PATCH, reqwest::multipart::Part::bytes(p));
+        }
+        if let Some(u) = snap.untracked {
+            form = form.part(PART_UNTRACKED, reqwest::multipart::Part::bytes(u));
+        }
+        let url = self.url(&format!("/sessions/{}/checkpoint", state.session_id));
+        let resp = self
+            .authed(self.http.post(url).multipart(form))
+            .send()
+            .await?;
+        match resp.status() {
+            s if s.is_success() => {
+                state.last_checkpoint = Some(Instant::now());
+                state.grown = false;
+                tracing::info!(session = %state.session_id, head = ?snap.meta.head_commit, dirty = snap.meta.is_dirty(), "checkpoint stored");
+                Ok(true)
+            }
+            // The server hasn't seen a chunk of this session yet; try later.
+            StatusCode::NOT_FOUND => Ok(false),
+            s => {
+                let text = resp.text().await.unwrap_or_default();
+                anyhow::bail!("checkpoint upload failed: {s}: {text}")
+            }
+        }
     }
 
     fn state_for(&self, path: &Path) -> Option<FileState> {
@@ -171,11 +281,11 @@ impl Tailer {
         if dir.parent()? != self.projects_dir() {
             return None;
         }
-        Some(FileState {
-            session_id: session_id.to_owned(),
-            encoded_cwd: dir.file_name()?.to_str()?.to_owned(),
-            offset: BackupOffset::default(),
-        })
+        Some(FileState::new(
+            session_id.to_owned(),
+            dir.file_name()?.to_str()?.to_owned(),
+            BackupOffset::default(),
+        ))
     }
 
     async fn upload_pending(&self, path: &Path, state: &mut FileState) -> anyhow::Result<()> {
@@ -195,7 +305,15 @@ impl Tailer {
             };
 
             match self.upload(state, &chunk).await? {
-                Upload::Acked(offset) => state.offset = offset,
+                Upload::Acked(offset) => {
+                    state.offset = offset;
+                    state.grown = true;
+                    let mut meta = SessionMetaUpdate::default();
+                    meta.observe_chunk(&chunk);
+                    if let Some(cwd) = meta.cwd {
+                        state.cwd = Some(cwd);
+                    }
+                }
                 Upload::Conflict(offset) => {
                     tracing::info!(session = %state.session_id, ?offset, "server position differs; resuming from it");
                     state.offset = if len < offset.acked_offset {
@@ -301,6 +419,34 @@ impl Tailer {
 enum Upload {
     Acked(BackupOffset),
     Conflict(BackupOffset),
+}
+
+fn modified_within(path: &Path, window: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age <= window)
+}
+
+/// The working directory in the last lines of a transcript, read from at
+/// most its final MiB.
+fn last_cwd(path: &Path) -> Option<String> {
+    const TAIL: u64 = 1024 * 1024;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(TAIL))).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    // Unless the whole file fit, the first line is probably cut: skip it.
+    let start = if len > TAIL {
+        buf.iter().position(|&b| b == b'\n')? + 1
+    } else {
+        0
+    };
+    let mut meta = SessionMetaUpdate::default();
+    meta.observe_chunk(&buf[start..]);
+    meta.cwd
 }
 
 fn next_generation(o: BackupOffset) -> BackupOffset {

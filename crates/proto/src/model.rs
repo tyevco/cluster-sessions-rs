@@ -104,9 +104,14 @@ pub struct GitCheckpoint {
     pub session_id: String,
     pub taken_at: DateTime<Utc>,
     pub cwd: String,
+    /// The repo's top level (`git rev-parse --show-toplevel`); `cwd` may be
+    /// a folder inside it.
+    pub repo_root: String,
     /// `git remote get-url origin`, when `cwd` is in a repo with one.
     pub repo_remote: Option<String>,
+    /// `None` on a detached HEAD.
     pub branch: Option<String>,
+    /// `None` in a repo with no commits yet.
     pub head_commit: Option<String>,
     /// Compressed size of `git diff HEAD`, 0 when the tree is clean.
     pub patch_bytes: u64,
