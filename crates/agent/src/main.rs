@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use csess_agent::cli::{self, ClientArgs};
-use csess_agent::scan::scan_transcripts;
+use csess_agent::tailer::{Tailer, TailerConfig};
 
 #[derive(Parser)]
 #[command(name = "csess-agent", version, about)]
@@ -14,7 +14,10 @@ struct Opts {
 #[derive(Subcommand)]
 enum Cmd {
     /// Back up this pod's sessions and serve restores (runs until stopped).
-    Daemon,
+    Daemon {
+        #[arg(long, env = "NODE_NAME")]
+        node_name: Option<String>,
+    },
     #[command(flatten)]
     Cli(cli::Command),
 }
@@ -24,20 +27,27 @@ async fn main() -> anyhow::Result<()> {
     csess_agent::init_tracing();
     let opts = Opts::parse();
     match opts.cmd {
-        Cmd::Daemon => daemon(&opts.client).await,
+        Cmd::Daemon { node_name } => daemon(&opts.client, node_name).await,
         Cmd::Cli(cmd) => cli::run(cmd, &opts.client).await,
     }
 }
 
-async fn daemon(client: &ClientArgs) -> anyhow::Result<()> {
-    let config_dir = csess_agent::claude_config_dir()?;
-    let found = scan_transcripts(&config_dir)?;
-    tracing::info!(
-        pod = client.pod_name().as_deref().unwrap_or("?"),
-        dir = %config_dir.display(),
-        transcripts = found.len(),
-        "daemon started; tailing not implemented yet"
+async fn daemon(client: &ClientArgs, node_name: Option<String>) -> anyhow::Result<()> {
+    let pod = client
+        .pod_name()
+        .ok_or_else(|| anyhow::anyhow!("set POD_NAME (or HOSTNAME)"))?;
+    let mut cfg = TailerConfig::new(
+        client.server.clone(),
+        pod,
+        csess_agent::claude_config_dir()?,
     );
-    tokio::signal::ctrl_c().await?;
-    Ok(())
+    cfg.token = client.token.clone();
+    cfg.node_name = node_name.filter(|n| !n.is_empty());
+    tracing::info!(pod = %cfg.pod_name, dir = %cfg.config_dir.display(), server = %cfg.server, "daemon starting");
+
+    let tailer = Tailer::new(cfg)?;
+    tokio::select! {
+        r = tailer.run() => r,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    }
 }

@@ -427,6 +427,7 @@ dependencies = [
  "cluster-sessions-server",
  "hex",
  "notify",
+ "object_store",
  "reqwest",
  "serde_json",
  "sha2",

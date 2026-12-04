@@ -8,9 +8,9 @@ It is the third piece next to [`herdr-cluster`](https://github.com/tyevco/herdr-
 (one herdr-core over many pods) and
 [`cluster-swap-rs`](https://github.com/tyevco/cluster-swap-rs) (shared Claude accounts).
 
-> **Status:** scaffolding. `cluster-sessions-proto` is done (types, `cwd`
-> encoding, transcript metadata). The server and agent run but answer
-> "not implemented yet".
+> **Status:** incremental backup works end to end: the agent streams
+> transcripts, the server stores and catalogs them (`local` or `s3`). Not yet
+> built: git checkpoints, the pod watcher, the `csess` commands, restore.
 
 ## Why
 

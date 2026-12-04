@@ -1,12 +1,12 @@
 //! `csess-agent`: runs in each worker pod. The daemon backs up this pod's
 //! Claude Code sessions; the `csess` CLI queries and restores them.
 //!
-//! Built so far: the CLI surface and the transcript scan. Next: the tailer
-//! (`notify`, newline-aligned offsets, zstd chunk upload), git checkpoints,
-//! then the hydrator.
+//! Built so far: the transcript scan and the tailer (incremental backup).
+//! Next: git checkpoints, the CLI commands, then the hydrator.
 
 pub mod cli;
 pub mod scan;
+pub mod tailer;
 
 use std::path::PathBuf;
 
