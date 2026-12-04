@@ -1,0 +1,535 @@
+//! The session catalog: one SQLite file beside the blobs.
+//!
+//! A chunk's blob is stored before its row commits, so the catalog never
+//! points at data that isn't there. A blob whose commit failed is orphaned
+//! and overwritten by the retry (same key).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use cluster_sessions_proto::api::repo_name;
+use cluster_sessions_proto::transcript::SessionMetaUpdate;
+use cluster_sessions_proto::{BackupOffset, SessionQuery, SessionRecord, SessionStatus};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+#[derive(Debug, thiserror::Error)]
+pub enum CatalogError {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("chunk does not continue the backup; server is at {0:?}")]
+    Conflict(BackupOffset),
+}
+
+pub type Result<T, E = CatalogError> = std::result::Result<T, E>;
+
+/// What to do with an uploaded chunk, given the server's position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// It continues the backup (or starts a new generation at 0): store it.
+    Append,
+    /// Already stored; acknowledge without storing again.
+    Duplicate(BackupOffset),
+    /// It doesn't line up. The agent resumes from this position.
+    Conflict(BackupOffset),
+}
+
+pub fn place_chunk(
+    current: Option<BackupOffset>,
+    generation: u64,
+    start: u64,
+    end: u64,
+) -> Placement {
+    let fresh = BackupOffset {
+        generation,
+        acked_offset: 0,
+    };
+    let Some(cur) = current else {
+        return if start == 0 {
+            Placement::Append
+        } else {
+            Placement::Conflict(fresh)
+        };
+    };
+    match generation.cmp(&cur.generation) {
+        std::cmp::Ordering::Equal if start == cur.acked_offset => Placement::Append,
+        std::cmp::Ordering::Equal if end <= cur.acked_offset => Placement::Duplicate(cur),
+        std::cmp::Ordering::Greater if start == 0 => Placement::Append,
+        std::cmp::Ordering::Greater => Placement::Conflict(fresh),
+        _ => Placement::Conflict(cur),
+    }
+}
+
+/// A chunk whose blob is stored, ready to commit.
+#[derive(Debug, Clone)]
+pub struct ChunkCommit<'a> {
+    pub session_id: &'a str,
+    pub pod_name: &'a str,
+    pub node_name: Option<&'a str>,
+    pub encoded_cwd: &'a str,
+    pub generation: u64,
+    pub offset_start: u64,
+    pub offset_end: u64,
+    pub blob_key: &'a str,
+    pub meta: &'a SessionMetaUpdate,
+    pub now: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChunk {
+    pub offset_start: u64,
+    pub offset_end: u64,
+    pub blob_key: String,
+}
+
+pub struct Catalog {
+    conn: Connection,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id      TEXT PRIMARY KEY,
+    pod_name        TEXT NOT NULL,
+    node_name       TEXT,
+    cwd             TEXT NOT NULL DEFAULT '',
+    encoded_cwd     TEXT NOT NULL,
+    repo_remote     TEXT,
+    repo_name       TEXT,
+    branch          TEXT,
+    head_commit     TEXT,
+    title           TEXT,
+    first_prompt    TEXT,
+    model           TEXT,
+    message_count   INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL,
+    generation      INTEGER NOT NULL,
+    acked_offset    INTEGER NOT NULL,
+    has_dirty_patch INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL,
+    last_active_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sessions_pod ON sessions(pod_name, status);
+CREATE TABLE IF NOT EXISTS pod_history (
+    session_id TEXT NOT NULL,
+    pod_name   TEXT NOT NULL,
+    first_seen TEXT NOT NULL,
+    PRIMARY KEY (session_id, pod_name)
+);
+CREATE TABLE IF NOT EXISTS chunks (
+    session_id   TEXT NOT NULL,
+    generation   INTEGER NOT NULL,
+    offset_start INTEGER NOT NULL,
+    offset_end   INTEGER NOT NULL,
+    blob_key     TEXT NOT NULL,
+    PRIMARY KEY (session_id, generation, offset_start)
+);
+";
+
+const RECORD_COLUMNS: &str = "session_id, pod_name, node_name, cwd, encoded_cwd, repo_remote, \
+    branch, head_commit, COALESCE(title, first_prompt), model, message_count, status, \
+    generation, acked_offset, has_dirty_patch, created_at, last_active_at";
+
+impl Catalog {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    pub fn offset(&self, session_id: &str) -> Result<Option<BackupOffset>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT generation, acked_offset FROM sessions WHERE session_id = ?1",
+                [session_id],
+                |r| {
+                    Ok(BackupOffset {
+                        generation: r.get(0)?,
+                        acked_offset: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn offsets<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<BTreeMap<String, BackupOffset>> {
+        let mut out = BTreeMap::new();
+        for id in ids {
+            if let Some(o) = self.offset(id)? {
+                out.insert(id.to_owned(), o);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records a stored chunk and folds its metadata into the session.
+    /// Re-checks placement inside the transaction.
+    pub fn commit_chunk(&mut self, c: &ChunkCommit<'_>) -> Result<BackupOffset> {
+        let tx = self.conn.transaction()?;
+        let current = tx
+            .query_row(
+                "SELECT generation, acked_offset FROM sessions WHERE session_id = ?1",
+                [c.session_id],
+                |r| {
+                    Ok(BackupOffset {
+                        generation: r.get(0)?,
+                        acked_offset: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        match place_chunk(current, c.generation, c.offset_start, c.offset_end) {
+            Placement::Append => {}
+            Placement::Duplicate(o) => return Ok(o),
+            Placement::Conflict(o) => return Err(CatalogError::Conflict(o)),
+        }
+
+        let now = c.now.to_rfc3339();
+        let active = c.meta.last_timestamp.unwrap_or(c.now).to_rfc3339();
+        let m = c.meta;
+        tx.execute(
+            "INSERT INTO sessions (session_id, pod_name, node_name, cwd, encoded_cwd, branch,
+                 title, first_prompt, model, message_count, status, generation, acked_offset,
+                 created_at, last_active_at)
+             VALUES (?1, ?2, ?3, COALESCE(?4, ''), ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?13, ?14)
+             ON CONFLICT(session_id) DO UPDATE SET
+                 pod_name = excluded.pod_name,
+                 node_name = COALESCE(excluded.node_name, node_name),
+                 cwd = COALESCE(?4, cwd),
+                 encoded_cwd = excluded.encoded_cwd,
+                 branch = COALESCE(excluded.branch, branch),
+                 title = COALESCE(excluded.title, title),
+                 first_prompt = COALESCE(first_prompt, excluded.first_prompt),
+                 model = COALESCE(excluded.model, model),
+                 message_count = CASE WHEN excluded.generation > generation
+                     THEN excluded.message_count ELSE message_count + excluded.message_count END,
+                 status = 'active',
+                 generation = excluded.generation,
+                 acked_offset = excluded.acked_offset,
+                 last_active_at = excluded.last_active_at",
+            params![
+                c.session_id,
+                c.pod_name,
+                c.node_name,
+                m.cwd,
+                c.encoded_cwd,
+                m.git_branch,
+                m.title,
+                m.first_prompt,
+                m.model,
+                m.messages_added,
+                c.generation,
+                c.offset_end,
+                now,
+                active,
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO pod_history (session_id, pod_name, first_seen) VALUES (?1, ?2, ?3)",
+            params![c.session_id, c.pod_name, now],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO chunks (session_id, generation, offset_start, offset_end, blob_key)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![c.session_id, c.generation, c.offset_start, c.offset_end, c.blob_key],
+        )?;
+        tx.commit()?;
+        Ok(BackupOffset {
+            generation: c.generation,
+            acked_offset: c.offset_end,
+        })
+    }
+
+    pub fn get(&self, session_id: &str) -> Result<Option<SessionRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {RECORD_COLUMNS} FROM sessions WHERE session_id = ?1"),
+                [session_id],
+                record_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn query(&self, q: &SessionQuery) -> Result<Vec<SessionRecord>> {
+        let mut sql = format!("SELECT {RECORD_COLUMNS} FROM sessions WHERE 1=1");
+        let mut args: Vec<String> = Vec::new();
+        // Adds an argument and returns its `?N` placeholder.
+        let mut arg = |v: String| {
+            args.push(v);
+            format!("?{}", args.len())
+        };
+        if let Some(s) = q.status {
+            sql += &format!(" AND status = {}", arg(s.as_str().into()));
+        }
+        if let Some(r) = &q.repo {
+            sql += &format!(" AND repo_name = {}", arg(repo_name(r).into()));
+        }
+        if let Some(b) = &q.branch {
+            sql += &format!(" AND branch = {}", arg(b.clone()));
+        }
+        if let Some(p) = &q.pod {
+            sql += &format!(" AND pod_name = {}", arg(p.clone()));
+        }
+        if let Some(text) = &q.q {
+            let n = arg(format!("%{}%", text.replace(['%', '_'], "")));
+            sql += &format!(" AND (title LIKE {n} OR first_prompt LIKE {n} OR cwd LIKE {n})");
+        }
+        sql.push_str(" ORDER BY last_active_at DESC LIMIT ");
+        sql.push_str(&q.limit.unwrap_or(50).min(500).to_string());
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), record_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn pod_history(&self, session_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pod_name FROM pod_history WHERE session_id = ?1 ORDER BY first_seen, rowid",
+        )?;
+        let rows = stmt.query_map([session_id], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The stored chunks of one generation, in offset order.
+    pub fn chunks(&self, session_id: &str, generation: u64) -> Result<Vec<StoredChunk>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT offset_start, offset_end, blob_key FROM chunks
+             WHERE session_id = ?1 AND generation = ?2 ORDER BY offset_start",
+        )?;
+        let rows = stmt.query_map(params![session_id, generation], |r| {
+            Ok(StoredChunk {
+                offset_start: r.get(0)?,
+                offset_end: r.get(1)?,
+                blob_key: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Marks every active or idle session on `pod` crashed. Returns how many.
+    pub fn mark_pod_crashed(&self, pod: &str) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE sessions SET status = 'crashed'
+             WHERE pod_name = ?1 AND status IN ('active', 'idle')",
+            [pod],
+        )?)
+    }
+}
+
+fn record_from_row(r: &Row<'_>) -> rusqlite::Result<SessionRecord> {
+    let status: String = r.get(11)?;
+    let time = |i: usize| -> rusqlite::Result<DateTime<Utc>> {
+        let s: String = r.get(i)?;
+        DateTime::parse_from_rfc3339(&s)
+            .map(|t| t.with_timezone(&Utc))
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    i,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })
+    };
+    Ok(SessionRecord {
+        session_id: r.get(0)?,
+        pod_name: r.get(1)?,
+        node_name: r.get(2)?,
+        cwd: r.get(3)?,
+        encoded_cwd: r.get(4)?,
+        repo_remote: r.get(5)?,
+        branch: r.get(6)?,
+        head_commit: r.get(7)?,
+        summary: r.get(8)?,
+        model: r.get(9)?,
+        message_count: r.get(10)?,
+        status: status.parse().unwrap_or(SessionStatus::Active),
+        offset: BackupOffset {
+            generation: r.get(12)?,
+            acked_offset: r.get(13)?,
+        },
+        has_dirty_patch: r.get(14)?,
+        created_at: time(15)?,
+        last_active_at: time(16)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn off(generation: u64, acked_offset: u64) -> BackupOffset {
+        BackupOffset {
+            generation,
+            acked_offset,
+        }
+    }
+
+    #[test]
+    fn placement_rules() {
+        use Placement::*;
+        assert_eq!(place_chunk(None, 0, 0, 10), Append);
+        assert_eq!(place_chunk(None, 3, 5, 10), Conflict(off(3, 0)));
+        assert_eq!(place_chunk(Some(off(0, 10)), 0, 10, 20), Append);
+        assert_eq!(
+            place_chunk(Some(off(0, 10)), 0, 0, 10),
+            Duplicate(off(0, 10))
+        );
+        assert_eq!(
+            place_chunk(Some(off(0, 10)), 0, 5, 15),
+            Conflict(off(0, 10))
+        );
+        assert_eq!(
+            place_chunk(Some(off(0, 10)), 0, 20, 30),
+            Conflict(off(0, 10))
+        );
+        assert_eq!(place_chunk(Some(off(0, 10)), 1, 0, 4), Append);
+        assert_eq!(place_chunk(Some(off(0, 10)), 1, 4, 8), Conflict(off(1, 0)));
+        assert_eq!(
+            place_chunk(Some(off(2, 10)), 1, 10, 20),
+            Conflict(off(2, 10))
+        );
+    }
+
+    fn commit<'a>(
+        cat: &mut Catalog,
+        pod: &'a str,
+        generation: u64,
+        start: u64,
+        end: u64,
+        meta: &'a SessionMetaUpdate,
+    ) -> Result<BackupOffset> {
+        let key = format!("s/gen-{generation}/{start}");
+        cat.commit_chunk(&ChunkCommit {
+            session_id: "s",
+            pod_name: pod,
+            node_name: None,
+            encoded_cwd: "-w-app",
+            generation,
+            offset_start: start,
+            offset_end: end,
+            blob_key: &key,
+            meta,
+            now: Utc::now(),
+        })
+    }
+
+    #[test]
+    fn commits_merge_metadata_and_track_pods() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        let first = SessionMetaUpdate {
+            cwd: Some("/w/app".into()),
+            git_branch: Some("main".into()),
+            first_prompt: Some("fix the build".into()),
+            messages_added: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            commit(&mut cat, "p0", 0, 0, 10, &first).unwrap(),
+            off(0, 10)
+        );
+
+        let second = SessionMetaUpdate {
+            first_prompt: Some("later prompt".into()),
+            title: Some("Fix the build".into()),
+            messages_added: 3,
+            ..Default::default()
+        };
+        commit(&mut cat, "p1", 0, 10, 25, &second).unwrap();
+        assert!(matches!(
+            commit(&mut cat, "p1", 0, 30, 40, &second),
+            Err(CatalogError::Conflict(o)) if o == off(0, 25)
+        ));
+
+        let r = cat.get("s").unwrap().unwrap();
+        assert_eq!(r.cwd, "/w/app");
+        assert_eq!(r.branch.as_deref(), Some("main"));
+        assert_eq!(r.summary.as_deref(), Some("Fix the build"));
+        assert_eq!(r.message_count, 5);
+        assert_eq!(r.pod_name, "p1");
+        assert_eq!(r.offset, off(0, 25));
+        assert_eq!(cat.pod_history("s").unwrap(), ["p0", "p1"]);
+        assert_eq!(cat.chunks("s", 0).unwrap().len(), 2);
+
+        // A new generation restarts the message count.
+        commit(
+            &mut cat,
+            "p1",
+            1,
+            0,
+            5,
+            &SessionMetaUpdate {
+                messages_added: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cat.get("s").unwrap().unwrap().message_count, 1);
+    }
+
+    #[test]
+    fn query_filters_and_crash_marking() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        let meta = SessionMetaUpdate {
+            cwd: Some("/w/oxide-route".into()),
+            first_prompt: Some("autorouter perf".into()),
+            ..Default::default()
+        };
+        commit(&mut cat, "p0", 0, 0, 10, &meta).unwrap();
+
+        let q = |q: SessionQuery| cat.query(&q).unwrap().len();
+        assert_eq!(q(SessionQuery::default()), 1);
+        assert_eq!(
+            q(SessionQuery {
+                q: Some("autorouter".into()),
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            q(SessionQuery {
+                q: Some("oxide".into()),
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            q(SessionQuery {
+                q: Some("nothing".into()),
+                ..Default::default()
+            }),
+            0
+        );
+        assert_eq!(
+            q(SessionQuery {
+                status: Some(SessionStatus::Crashed),
+                ..Default::default()
+            }),
+            0
+        );
+
+        assert_eq!(cat.mark_pod_crashed("p0").unwrap(), 1);
+        assert_eq!(
+            cat.query(&SessionQuery {
+                status: Some(SessionStatus::Crashed),
+                pod: Some("p0".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+}

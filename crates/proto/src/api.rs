@@ -18,12 +18,17 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{BackupOffset, GitCheckpoint, SessionRecord, SessionStatus};
-use crate::transcript::SessionMetaUpdate;
 
 pub const DEFAULT_PORT: u16 = 9499;
 
+/// Largest uncompressed chunk the server accepts.
+pub const MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Headers of a chunk upload. The body is the zstd-compressed byte range
-/// `[offset-start, offset-end)` of the transcript, ending on a newline.
+/// `[offset-start, offset-end)` of the transcript, ending on a newline. The
+/// server reads catalog metadata from the lines themselves
+/// ([`SessionMetaUpdate`](crate::transcript::SessionMetaUpdate)), so nothing
+/// non-ASCII has to travel in a header. `NODE` is optional.
 pub mod headers {
     pub const GENERATION: &str = "x-csess-generation";
     pub const OFFSET_START: &str = "x-csess-offset-start";
@@ -31,10 +36,10 @@ pub mod headers {
     /// SHA-256 (hex) of the uncompressed bytes, so the server can check the
     /// chunk after decompressing.
     pub const SHA256: &str = "x-csess-sha256";
-    /// JSON [`SessionMetaUpdate`](crate::transcript::SessionMetaUpdate) for
-    /// the lines in this chunk.
-    pub const META: &str = "x-csess-meta";
+    /// The transcript's folder under `projects/`.
+    pub const ENCODED_CWD: &str = "x-csess-encoded-cwd";
     pub const POD: &str = "x-csess-pod";
+    pub const NODE: &str = "x-csess-node";
 }
 
 pub const CHUNK_HEADERS: &[&str] = &[
@@ -42,7 +47,7 @@ pub const CHUNK_HEADERS: &[&str] = &[
     headers::OFFSET_START,
     headers::OFFSET_END,
     headers::SHA256,
-    headers::META,
+    headers::ENCODED_CWD,
     headers::POD,
 ];
 
@@ -77,16 +82,6 @@ pub struct HandshakeResponse {
 pub struct ChunkAck {
     #[serde(flatten)]
     pub offset: BackupOffset,
-}
-
-/// Metadata of one chunk, as the agent builds it before upload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChunkMeta {
-    pub generation: u64,
-    pub offset_start: u64,
-    pub offset_end: u64,
-    pub sha256: String,
-    pub meta: SessionMetaUpdate,
 }
 
 /// Filters of `GET /v1/sessions`. All are optional and combine with AND.

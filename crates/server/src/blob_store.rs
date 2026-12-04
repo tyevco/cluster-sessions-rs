@@ -11,10 +11,42 @@
 //!
 //! Chunk offsets are zero-padded so a plain key listing is in offset order.
 //!
-//! The store itself (`object_store`, local and S3) comes with the upload
-//! endpoints.
+//! Both backends go through `object_store`, so nothing else in the server
+//! knows which one is in use.
+
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use object_store::ObjectStore;
+use object_store::aws::AmazonS3Builder;
+use object_store::local::LocalFileSystem;
+
+use crate::config::{Config, StorageKind};
+
+pub type Store = Arc<dyn ObjectStore>;
+
+/// Opens the backend `config` names. Local blobs go under `<data-dir>/blobs`.
+pub fn open(config: &Config) -> anyhow::Result<Store> {
+    Ok(match config.storage {
+        StorageKind::Local => {
+            let dir = config.data_dir.join("blobs");
+            std::fs::create_dir_all(&dir)?;
+            Arc::new(LocalFileSystem::new_with_prefix(dir)?)
+        }
+        StorageKind::S3 => {
+            let bucket = config
+                .s3_bucket
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("--s3-bucket is required with --storage s3"))?;
+            Arc::new(
+                AmazonS3Builder::from_env()
+                    .with_bucket_name(bucket)
+                    .with_allow_http(true)
+                    .build()?,
+            )
+        }
+    })
+}
 
 pub fn generation_prefix(session_id: &str, generation: u64) -> String {
     format!("{session_id}/gen-{generation}")

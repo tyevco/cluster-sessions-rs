@@ -1,25 +1,64 @@
 //! The HTTP API. Every `/v1` route needs the bearer token; `/healthz` does not.
 //! Routes not built yet answer `501 Not Implemented`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use axum::Router;
-use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use cluster_sessions_proto::api::{MAX_CHUNK_BYTES, headers};
+use cluster_sessions_proto::paths::is_uuid;
+use cluster_sessions_proto::transcript::SessionMetaUpdate;
+use cluster_sessions_proto::{
+    ChunkAck, HandshakeRequest, HandshakeResponse, SessionDetail, SessionQuery, SessionRecord,
+};
+use object_store::{ObjectStoreExt, PutPayload};
+use sha2::{Digest, Sha256};
+
+use crate::blob_store::{Store, chunk_key};
+use crate::catalog::{Catalog, CatalogError, ChunkCommit, Placement, place_chunk};
+
+/// Lines of transcript returned by `GET /v1/sessions/{id}`.
+const TAIL_LINES: usize = 10;
 
 pub struct AppState {
     pub token: String,
+    pub catalog: Mutex<Catalog>,
+    pub store: Store,
+    /// Serializes chunk uploads, so the placement check, the blob write and
+    /// the commit see one consistent position.
+    pub upload_lock: tokio::sync::Mutex<()>,
+}
+
+impl AppState {
+    pub fn new(token: String, catalog: Catalog, store: Store) -> Self {
+        Self {
+            token,
+            catalog: Mutex::new(catalog),
+            store,
+            upload_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn catalog(&self) -> std::sync::MutexGuard<'_, Catalog> {
+        self.catalog.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     let v1 = Router::new()
-        .route("/sessions/handshake", post(not_implemented))
-        .route("/sessions", get(not_implemented))
-        .route("/sessions/{id}", get(not_implemented))
-        .route("/sessions/{id}/chunks", post(not_implemented))
+        .route("/sessions/handshake", post(handshake))
+        .route("/sessions", get(list_sessions))
+        .route("/sessions/{id}", get(session_detail))
+        .route(
+            "/sessions/{id}/chunks",
+            post(upload_chunk).layer(DefaultBodyLimit::max(MAX_CHUNK_BYTES as usize)),
+        )
         .route("/sessions/{id}/checkpoint", post(not_implemented))
         .route("/sessions/{id}/restore", post(not_implemented))
         .layer(middleware::from_fn_with_state(state.clone(), require_token));
@@ -28,6 +67,227 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .nest("/v1", v1)
         .with_state(state)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("not found")]
+    NotFound,
+    #[error("conflict")]
+    Conflict(ChunkAck),
+    #[error(transparent)]
+    Internal(#[from] anyhow::Error),
+}
+
+impl From<CatalogError> for ApiError {
+    fn from(e: CatalogError) -> Self {
+        match e {
+            CatalogError::Conflict(offset) => Self::Conflict(ChunkAck { offset }),
+            other => Self::Internal(other.into()),
+        }
+    }
+}
+
+impl From<object_store::Error> for ApiError {
+    fn from(e: object_store::Error) -> Self {
+        Self::Internal(e.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m).into_response(),
+            Self::NotFound => StatusCode::NOT_FOUND.into_response(),
+            Self::Conflict(ack) => (StatusCode::CONFLICT, Json(ack)).into_response(),
+            Self::Internal(e) => {
+                tracing::error!(error = %e, "request failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+            }
+        }
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+fn bad(msg: impl Into<String>) -> ApiError {
+    ApiError::BadRequest(msg.into())
+}
+
+async fn handshake(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HandshakeRequest>,
+) -> ApiResult<Json<HandshakeResponse>> {
+    let offsets = state
+        .catalog()
+        .offsets(req.sessions.iter().map(|s| s.session_id.as_str()))?;
+    tracing::info!(pod = %req.pod_name, local = req.sessions.len(), known = offsets.len(), "handshake");
+    Ok(Json(HandshakeResponse { offsets }))
+}
+
+struct ChunkHeaders {
+    generation: u64,
+    offset_start: u64,
+    offset_end: u64,
+    sha256: String,
+    encoded_cwd: String,
+    pod: String,
+    node: Option<String>,
+}
+
+fn chunk_headers(h: &HeaderMap) -> ApiResult<ChunkHeaders> {
+    let text = |name: &str| -> ApiResult<Option<String>> {
+        h.get(name)
+            .map(|v| {
+                v.to_str()
+                    .map(str::to_owned)
+                    .map_err(|_| bad(format!("{name} is not ASCII")))
+            })
+            .transpose()
+    };
+    let required = |name: &str| text(name)?.ok_or_else(|| bad(format!("missing {name}")));
+    let number = |name: &str| -> ApiResult<u64> {
+        required(name)?
+            .parse()
+            .map_err(|_| bad(format!("{name} is not a number")))
+    };
+    let parsed = ChunkHeaders {
+        generation: number(headers::GENERATION)?,
+        offset_start: number(headers::OFFSET_START)?,
+        offset_end: number(headers::OFFSET_END)?,
+        sha256: required(headers::SHA256)?.to_ascii_lowercase(),
+        encoded_cwd: required(headers::ENCODED_CWD)?,
+        pod: required(headers::POD)?,
+        node: text(headers::NODE)?.filter(|n| !n.is_empty()),
+    };
+    if parsed.offset_end <= parsed.offset_start {
+        return Err(bad("empty or inverted range"));
+    }
+    if parsed.offset_end - parsed.offset_start > MAX_CHUNK_BYTES {
+        return Err(bad("chunk too large"));
+    }
+    if parsed.encoded_cwd.contains(['/', '\\']) || parsed.encoded_cwd.contains("..") {
+        return Err(bad("bad encoded cwd"));
+    }
+    Ok(parsed)
+}
+
+/// Checks a compressed chunk against its headers and returns the plain bytes.
+fn verify_chunk(body: &[u8], h: &ChunkHeaders) -> ApiResult<Vec<u8>> {
+    let expected = (h.offset_end - h.offset_start) as usize;
+    let mut plain = Vec::with_capacity(expected);
+    let mut decoder =
+        zstd::stream::Decoder::new(body).map_err(|e| bad(format!("not zstd: {e}")))?;
+    // One byte past the expected length is enough to detect an oversized chunk.
+    std::io::copy(
+        &mut std::io::Read::take(&mut decoder, expected as u64 + 1),
+        &mut plain,
+    )
+    .map_err(|e| bad(format!("bad zstd stream: {e}")))?;
+    if plain.len() != expected {
+        return Err(bad("length does not match the offsets"));
+    }
+    if plain.last() != Some(&b'\n') {
+        return Err(bad("chunk does not end on a line"));
+    }
+    if hex::encode(Sha256::digest(&plain)) != h.sha256 {
+        return Err(bad("sha256 mismatch"));
+    }
+    Ok(plain)
+}
+
+async fn upload_chunk(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+    hdrs: HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<ChunkAck>> {
+    if !is_uuid(&session_id) {
+        return Err(bad("session id is not a UUID"));
+    }
+    let h = chunk_headers(&hdrs)?;
+    let plain = verify_chunk(&body, &h)?;
+
+    let _guard = state.upload_lock.lock().await;
+    let current = state.catalog().offset(&session_id)?;
+    match place_chunk(current, h.generation, h.offset_start, h.offset_end) {
+        Placement::Append => {}
+        Placement::Duplicate(offset) => return Ok(Json(ChunkAck { offset })),
+        Placement::Conflict(offset) => return Err(ApiError::Conflict(ChunkAck { offset })),
+    }
+
+    let key = chunk_key(&session_id, h.generation, h.offset_start);
+    state
+        .store
+        .put(&key.as_str().into(), PutPayload::from_bytes(body))
+        .await?;
+
+    let mut meta = SessionMetaUpdate::default();
+    meta.observe_chunk(&plain);
+    let offset = state.catalog().commit_chunk(&ChunkCommit {
+        session_id: &session_id,
+        pod_name: &h.pod,
+        node_name: h.node.as_deref(),
+        encoded_cwd: &h.encoded_cwd,
+        generation: h.generation,
+        offset_start: h.offset_start,
+        offset_end: h.offset_end,
+        blob_key: &key,
+        meta: &meta,
+        now: Utc::now(),
+    })?;
+    Ok(Json(ChunkAck { offset }))
+}
+
+async fn list_sessions(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SessionQuery>,
+) -> ApiResult<Json<Vec<SessionRecord>>> {
+    Ok(Json(state.catalog().query(&q)?))
+}
+
+async fn session_detail(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Json<SessionDetail>> {
+    let (record, pod_history, chunks) = {
+        let cat = state.catalog();
+        let record = cat.get(&session_id)?.ok_or(ApiError::NotFound)?;
+        let history = cat.pod_history(&session_id)?;
+        let chunks = cat.chunks(&session_id, record.offset.generation)?;
+        (record, history, chunks)
+    };
+
+    // Read chunks from the end until there are enough lines for the tail.
+    let mut lines: Vec<String> = Vec::new();
+    for chunk in chunks.iter().rev() {
+        let blob = state
+            .store
+            .get(&chunk.blob_key.as_str().into())
+            .await?
+            .bytes()
+            .await?;
+        let plain = zstd::stream::decode_all(&blob[..]).map_err(anyhow::Error::from)?;
+        let mut chunk_lines: Vec<String> = String::from_utf8_lossy(&plain)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        chunk_lines.append(&mut lines);
+        lines = chunk_lines;
+        if lines.len() >= TAIL_LINES {
+            break;
+        }
+    }
+    let tail = lines.split_off(lines.len().saturating_sub(TAIL_LINES));
+
+    Ok(Json(SessionDetail {
+        record,
+        checkpoints: Vec::new(),
+        pod_history,
+        tail,
+    }))
 }
 
 async fn require_token(
@@ -60,16 +320,44 @@ async fn not_implemented() -> StatusCode {
 mod tests {
     use super::*;
     use axum::body::Body;
+    use object_store::memory::InMemory;
     use tower::ServiceExt;
 
+    const ID: &str = "5e51b833-aa91-465a-a4f3-acba8026b5ba";
+
     fn app() -> Router {
-        router(Arc::new(AppState {
-            token: "secret".into(),
-        }))
+        router(Arc::new(AppState::new(
+            "secret".into(),
+            Catalog::open_in_memory().unwrap(),
+            Arc::new(InMemory::new()),
+        )))
     }
 
-    async fn status(req: axum::http::Request<Body>) -> StatusCode {
-        app().oneshot(req).await.unwrap().status()
+    fn authed(b: axum::http::request::Builder) -> axum::http::request::Builder {
+        b.header(header::AUTHORIZATION, "Bearer secret")
+    }
+
+    fn chunk_req(generation: u64, start: u64, plain: &[u8]) -> axum::http::Request<Body> {
+        authed(axum::http::Request::post(format!(
+            "/v1/sessions/{ID}/chunks"
+        )))
+        .header(headers::GENERATION, generation)
+        .header(headers::OFFSET_START, start)
+        .header(headers::OFFSET_END, start + plain.len() as u64)
+        .header(headers::SHA256, hex::encode(Sha256::digest(plain)))
+        .header(headers::ENCODED_CWD, "-w-app")
+        .header(headers::POD, "herdr-worker-0")
+        .body(Body::from(zstd::encode_all(plain, 0).unwrap()))
+        .unwrap()
+    }
+
+    async fn send(app: &Router, req: axum::http::Request<Body>) -> (StatusCode, Bytes) {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, body)
     }
 
     #[tokio::test]
@@ -77,26 +365,76 @@ mod tests {
         let req = axum::http::Request::get("/healthz")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(status(req).await, StatusCode::OK);
+        assert_eq!(send(&app(), req).await.0, StatusCode::OK);
     }
 
     #[tokio::test]
     async fn v1_needs_the_token() {
+        let app = app();
         let bare = axum::http::Request::get("/v1/sessions")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(status(bare).await, StatusCode::UNAUTHORIZED);
-
+        assert_eq!(send(&app, bare).await.0, StatusCode::UNAUTHORIZED);
         let wrong = axum::http::Request::get("/v1/sessions")
             .header(header::AUTHORIZATION, "Bearer nope")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(status(wrong).await, StatusCode::UNAUTHORIZED);
-
-        let good = axum::http::Request::get("/v1/sessions")
-            .header(header::AUTHORIZATION, "Bearer secret")
+        assert_eq!(send(&app, wrong).await.0, StatusCode::UNAUTHORIZED);
+        let good = authed(axum::http::Request::get("/v1/sessions"))
             .body(Body::empty())
             .unwrap();
-        assert_eq!(status(good).await, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(send(&app, good).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn chunks_append_dedupe_and_conflict() {
+        let app = app();
+        let a = b"{\"type\":\"user\",\"cwd\":\"/w/app\",\"message\":{\"content\":\"hi\"}}\n";
+        let b = b"{\"type\":\"ai-title\",\"aiTitle\":\"Say hi\"}\n";
+
+        let (st, body) = send(&app, chunk_req(0, 0, a)).await;
+        assert_eq!(st, StatusCode::OK, "{body:?}");
+        let n = a.len() as u64;
+        assert_eq!(send(&app, chunk_req(0, n, b)).await.0, StatusCode::OK);
+        // A retry of the first chunk is acknowledged, not stored again.
+        let (st, body) = send(&app, chunk_req(0, 0, a)).await;
+        assert_eq!(st, StatusCode::OK);
+        let ack: ChunkAck = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ack.offset.acked_offset, n + b.len() as u64);
+        // A gap is refused with the position to resume from.
+        let (st, body) = send(&app, chunk_req(0, 999, b)).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        let ack: ChunkAck = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ack.offset.acked_offset, n + b.len() as u64);
+
+        let req = authed(axum::http::Request::get(format!("/v1/sessions/{ID}")))
+            .body(Body::empty())
+            .unwrap();
+        let (st, body) = send(&app, req).await;
+        assert_eq!(st, StatusCode::OK);
+        let detail: SessionDetail = serde_json::from_slice(&body).unwrap();
+        assert_eq!(detail.record.summary.as_deref(), Some("Say hi"));
+        assert_eq!(detail.record.cwd, "/w/app");
+        assert_eq!(detail.tail.len(), 2);
+        assert_eq!(detail.pod_history, ["herdr-worker-0"]);
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_chunks() {
+        let app = app();
+        let mut partial = chunk_req(0, 0, b"{\"a\":1}");
+        assert_eq!(send(&app, partial).await.0, StatusCode::BAD_REQUEST);
+
+        partial = chunk_req(0, 0, b"{}\n");
+        partial
+            .headers_mut()
+            .insert(headers::SHA256, "00".parse().unwrap());
+        assert_eq!(send(&app, partial).await.0, StatusCode::BAD_REQUEST);
+
+        partial = chunk_req(0, 0, b"{}\n");
+        partial
+            .headers_mut()
+            .insert(headers::OFFSET_END, "9".parse().unwrap());
+        assert_eq!(send(&app, partial).await.0, StatusCode::BAD_REQUEST);
     }
 }
