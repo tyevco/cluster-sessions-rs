@@ -24,11 +24,13 @@ pub fn claude_config_dir() -> anyhow::Result<PathBuf> {
     ))
 }
 
-/// Logs to stderr, `RUST_LOG` or `info` by default.
-pub fn init_tracing() {
+/// Logs to stderr: `RUST_LOG`, else `default` (`info` for the daemon,
+/// `warn` for CLI commands, whose output is the answer).
+pub fn init_tracing(default: &str) {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| default.into()),
         )
         .with_writer(std::io::stderr)
         .init();

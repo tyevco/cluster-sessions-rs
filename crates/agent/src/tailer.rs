@@ -421,7 +421,7 @@ enum Upload {
     Conflict(BackupOffset),
 }
 
-fn modified_within(path: &Path, window: Duration) -> bool {
+pub fn modified_within(path: &Path, window: Duration) -> bool {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
