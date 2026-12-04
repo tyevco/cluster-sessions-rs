@@ -1,0 +1,135 @@
+# cluster-sessions-rs
+
+Backs up Claude Code sessions running on K3s worker pods and restores them on
+any pod. A central server keeps a catalog and the backups. An agent in each
+pod streams transcripts and git state to it and rehydrates them on restore.
+
+It is the third piece next to [`herdr-cluster`](https://github.com/tyevco/herdr-cluster)
+(one herdr-core over many pods) and
+[`cluster-swap-rs`](https://github.com/tyevco/cluster-swap-rs) (shared Claude accounts).
+
+> **Status:** design only. No code yet.
+
+## Why
+
+herdr-cluster can re-run a command on another pod (`cluster.resume` with
+`allow_relocate`), but the Claude Code conversation lives in the dead pod's
+`~/.claude/projects/`. Lose the pod and you lose:
+
+- **The transcript.** `claude --resume <id>` needs the `.jsonl` on the pod it
+  runs on, under the same `cwd`.
+- **Uncommitted work.** A fresh clone has none of the dirty tree.
+- **The history.** There is no cluster-wide list of sessions.
+
+## How it works
+
+```
+   Pods (app=herdr-worker)                 cluster-sessions-server
+ ┌──────────────────────────┐            ┌─────────────────────────────┐
+ │ csess-agent              │  chunks    │ catalog (SQLite)            │
+ │  tailer: .jsonl offsets  ├───────────►│ blob store (PVC or S3)      │
+ │  git_snap: HEAD + diff   │ checkpoints│ pod watcher: Active→Crashed │
+ │  hydrator: restore       │◄───────────┤ restore orchestration       │
+ └──────────────────────────┘  restore   └──────────────┬──────────────┘
+                                                        │ pick pod / launch
+                                                        ▼
+                                                  herdr-cluster
+```
+
+**Incremental backup** (`csess-agent`, `tailer.rs`)
+
+- Watches `~/.claude/projects/` (debounced ~1.5 s) and uploads only the bytes
+  appended since the server's acked offset. Goal: lose at most ~2 s on a crash.
+- Uploads end on a newline, so a half-written JSONL line is never sent.
+- Chunks are zstd-compressed, sent with `X-Offset-Start`, `X-Offset-End` and
+  `X-Prev-Sha256`; the local offset advances only after `200 OK`.
+- If a file shrinks (rewrite or compaction), it starts a new generation from
+  offset 0.
+- Also backs up subagent transcripts (`<session-uuid>/…`) and
+  `~/.claude/todos/<session-uuid>*.json`.
+
+**Git checkpoints** (`git_snap.rs`)
+
+- Taken when a session starts, every 5 min while it is writing, on
+  `csess snapshot`, and from the pod's preStop hook.
+- Records `cwd`, `origin` remote, branch, `HEAD`, `git diff HEAD` and an archive
+  of untracked, non-ignored files.
+- Caps: patch 10 MB, untracked 25 MB (`CSESS_MAX_PATCH_BYTES`,
+  `CSESS_MAX_UNTRACKED_BYTES`). Always skips `target/`, `node_modules/`,
+  `.venv/`, `__pycache__/`, `.next/`, `dist/`. Over the cap, the transcript and
+  `HEAD` still upload and the checkpoint is flagged `patch_truncated`.
+
+**Catalog and crash detection** (`cluster-sessions-server`)
+
+- One row per session: pod, node, `cwd`, repo, branch, `HEAD`, summary,
+  status (`Active` / `Idle` / `Crashed` / `Archived`), generation, acked offset.
+- A pod watcher marks a pod's `Active` sessions `Crashed` when the pod fails,
+  is deleted, or its container restarts (OOMKilled, Error). A heartbeat sweep
+  does the same after 20 s of silence.
+- Idle sessions (>10 min) are compacted into one `transcript.jsonl.zst`.
+
+**Restore** (`hydrator.rs`)
+
+1. Pick a target pod: `--target-pod`, else ask herdr-cluster for the best pod
+   with repo affinity.
+2. Make the workspace: clone `repo_remote` into the same `cwd` if missing,
+   check out `HEAD` (on `csess-restore/<id>` if detached), apply the patch with
+   `git apply --3way` and unpack untracked files. On a conflict, write
+   `<cwd>/.csess-recovery.patch` instead of failing.
+3. Write the transcript, subagent and todo files atomically (temp → fsync →
+   rename, dir mode 0700).
+4. With `--launch`, start `claude --resume <id>` through herdr-cluster on that
+   pod and return the terminal address.
+
+## Storage
+
+| `CSESS_STORAGE` | Settings | Use |
+|---|---|---|
+| `local` (default) | `CSESS_DATA_DIR=/data/sessions` | single node, RWO PVC |
+| `s3` | `CSESS_S3_BUCKET`, `AWS_ENDPOINT_URL` | MinIO / R2 / S3, multi-node |
+
+Both go through the `object_store` crate, so there is one code path.
+
+## Server API (port 9499)
+
+| Endpoint | |
+|---|---|
+| `POST /v1/sessions/handshake` | agent startup: `{session_id → generation, acked_offset}` |
+| `POST /v1/sessions/{id}/chunks` | append a compressed byte range + metadata |
+| `POST /v1/sessions/{id}/checkpoint` | upload a git checkpoint |
+| `GET /v1/sessions` | `?status=crashed&repo=…&q=…&limit=50` |
+| `GET /v1/sessions/{id}` | details, checkpoint history, transcript tail |
+| `POST /v1/sessions/{id}/restore` | hydrate a target pod; returns the resume command |
+
+## CLI (inside a worker pod)
+
+```sh
+csess ls [--crashed] [--active] [--repo NAME] [--json]
+csess inspect <session-id>          # pods, cwd, git state, offset, last 5 turns
+csess snapshot [<session-id>]       # flush now
+csess restore <session-id> [--target-pod POD] [--no-git-patch] [--launch]
+```
+
+## Layout (planned)
+
+| crate | role |
+|---|---|
+| `cluster-sessions-proto` | `SessionRecord`, `SessionStatus`, `GitCheckpoint`, chunk and restore types, `cwd` encoder |
+| `cluster-sessions-server` | axum API, SQLite catalog, blob store, pod watcher |
+| `csess-agent` | `csess-agent daemon` and the `csess` CLI: tailer, git_snap, hydrator |
+
+Build order: proto → server → tailer + git_snap → hydrator, pod watcher, CLI and
+a kill-a-pod-then-restore integration test → `deploy/` manifests.
+
+## To verify before building
+
+- **`cwd` encoding.** Claude Code turns every non-alphanumeric character into
+  `-` (`/work/my_app.rs` → `-work-my-app-rs`), not just `/`. Check against a
+  current build, and reuse `cswap-core` if it already has the helper.
+- **`sessions-index.json`.** Confirm current Claude Code builds still write and
+  read it before the hydrator depends on it.
+- **Overlap with herdr-cluster.** `cluster.resume` already clones
+  `repo_remote` on relocate. Decide which side owns workspace prep, so the two
+  don't clone into the same `cwd`.
+- **Secrets in transcripts.** Backups hold whatever the sessions saw. The blob
+  store needs the same care as the account Secrets.
