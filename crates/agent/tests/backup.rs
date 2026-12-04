@@ -166,3 +166,177 @@ async fn ignores_files_that_are_not_top_level_transcripts() {
     t.sync_path(&nested).await.unwrap();
     assert_eq!(t.position(&nested), None);
 }
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn checkpoints_follow_the_session_working_tree() {
+    let server = start_server().await;
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let repo = work.path().canonicalize().unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(
+        &repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "git@github.com:o/oxide-route.git",
+        ],
+    );
+    std::fs::write(repo.join("lib.rs"), "fn a() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    let cwd = repo.to_str().unwrap();
+
+    let path = transcript(home.path());
+    append(&path, &user(cwd, "start"));
+    let mut t = tailer(&server, "herdr-worker-0", home.path());
+
+    // First sync: backed up, and a clean checkpoint taken at once.
+    t.sync_path(&path).await.unwrap();
+    let d = detail(&server).await;
+    assert_eq!(d.checkpoints.len(), 1);
+    assert_eq!(
+        d.record.repo_remote.as_deref(),
+        Some("git@github.com:o/oxide-route.git")
+    );
+    assert!(d.record.head_commit.is_some());
+    assert!(!d.record.has_dirty_patch);
+
+    // More lines and an edit, but the 5-minute timer has not run out.
+    std::fs::write(repo.join("lib.rs"), "fn a() { b() }\n").unwrap();
+    std::fs::write(repo.join("new.rs"), "fn b() {}\n").unwrap();
+    append(&path, &user(cwd, "edit"));
+    t.sync_path(&path).await.unwrap();
+    assert_eq!(detail(&server).await.checkpoints.len(), 1);
+
+    // `csess snapshot` forces one: now dirty, with both blobs.
+    assert!(t.snapshot_now(&path).await.unwrap());
+    let d = detail(&server).await;
+    assert_eq!(d.checkpoints.len(), 2);
+    let newest = &d.checkpoints[0];
+    assert!(newest.patch_bytes > 0 && newest.untracked_bytes > 0 && !newest.truncated);
+    assert!(d.record.has_dirty_patch);
+
+    // The repo filter finds the session.
+    let found: Vec<cluster_sessions_proto::SessionRecord> = reqwest::Client::new()
+        .get(format!("{server}/v1/sessions?repo=oxide-route"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+}
+
+#[tokio::test]
+async fn sessions_outside_git_get_no_checkpoint() {
+    let server = start_server().await;
+    let home = tempfile::tempdir().unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    let path = transcript(home.path());
+    append(&path, &user(plain.path().to_str().unwrap(), "hi"));
+    let mut t = tailer(&server, "herdr-worker-0", home.path());
+    t.sync_path(&path).await.unwrap();
+    assert!(!t.snapshot_now(&path).await.unwrap());
+    assert!(detail(&server).await.checkpoints.is_empty());
+}
+
+#[tokio::test]
+async fn the_server_rejects_bad_checkpoints() {
+    use reqwest::multipart::{Form, Part};
+    let server = start_server().await;
+    let meta = |session: &str, patch_bytes: u64| {
+        serde_json::json!({
+            "session_id": session, "taken_at": "2026-12-04T20:00:00Z", "cwd": "/w", "repo_root": "/w",
+            "repo_remote": null, "branch": null, "head_commit": null,
+            "patch_bytes": patch_bytes, "untracked_bytes": 0, "truncated": false
+        })
+        .to_string()
+    };
+    let post = |form: Form| {
+        let server = server.clone();
+        async move {
+            reqwest::Client::new()
+                .post(format!("{server}/v1/sessions/{ID}/checkpoint"))
+                .bearer_auth(TOKEN)
+                .multipart(form)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    // Unknown session: 404, nothing stored.
+    assert_eq!(post(Form::new().text("meta", meta(ID, 0))).await, 404);
+
+    let home = tempfile::tempdir().unwrap();
+    let path = transcript(home.path());
+    append(&path, &user("/w", "hi"));
+    tailer(&server, "p", home.path())
+        .sync_path(&path)
+        .await
+        .unwrap();
+
+    let other = "11111111-2222-3333-4444-555555555555";
+    assert_eq!(post(Form::new().text("meta", meta(other, 0))).await, 400);
+    // Declared size doesn't match the part.
+    let z = zstd::encode_all(&b"diff"[..], 0).unwrap();
+    assert_eq!(
+        post(
+            Form::new()
+                .text("meta", meta(ID, 1))
+                .part("patch", Part::bytes(z.clone()))
+        )
+        .await,
+        400
+    );
+    // Not zstd.
+    assert_eq!(
+        post(
+            Form::new()
+                .text("meta", meta(ID, 4))
+                .part("patch", Part::bytes(b"diff".to_vec()))
+        )
+        .await,
+        400
+    );
+    assert_eq!(post(Form::new()).await, 400);
+    // A good one.
+    let n = z.len() as u64;
+    assert_eq!(
+        post(
+            Form::new()
+                .text("meta", meta(ID, n))
+                .part("patch", Part::bytes(z))
+        )
+        .await,
+        204
+    );
+    assert_eq!(detail(&server).await.checkpoints.len(), 1);
+}

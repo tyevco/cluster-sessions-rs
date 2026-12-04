@@ -10,7 +10,9 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use cluster_sessions_proto::api::repo_name;
 use cluster_sessions_proto::transcript::SessionMetaUpdate;
-use cluster_sessions_proto::{BackupOffset, SessionQuery, SessionRecord, SessionStatus};
+use cluster_sessions_proto::{
+    BackupOffset, GitCheckpoint, SessionQuery, SessionRecord, SessionStatus,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 #[derive(Debug, thiserror::Error)]
@@ -123,7 +125,22 @@ CREATE TABLE IF NOT EXISTS chunks (
     blob_key     TEXT NOT NULL,
     PRIMARY KEY (session_id, generation, offset_start)
 );
+CREATE TABLE IF NOT EXISTS checkpoints (
+    session_id    TEXT NOT NULL,
+    taken_at      TEXT NOT NULL,
+    meta          TEXT NOT NULL,
+    patch_key     TEXT,
+    untracked_key TEXT,
+    PRIMARY KEY (session_id, taken_at)
+);
 ";
+
+/// Where a checkpoint's blobs are stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckpointBlobs {
+    pub patch_key: Option<String>,
+    pub untracked_key: Option<String>,
+}
 
 const RECORD_COLUMNS: &str = "session_id, pod_name, node_name, cwd, encoded_cwd, repo_remote, \
     branch, head_commit, COALESCE(title, first_prompt), model, message_count, status, \
@@ -319,6 +336,80 @@ impl Catalog {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Records a checkpoint whose blobs are stored. The newest one also sets
+    /// the session's repo, branch, `HEAD` and dirty flag. `Ok(false)` when
+    /// the session is unknown (no transcript chunk has arrived yet).
+    pub fn add_checkpoint(&mut self, cp: &GitCheckpoint, blobs: &CheckpointBlobs) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let known: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1)",
+            [&cp.session_id],
+            |r| r.get(0),
+        )?;
+        if !known {
+            return Ok(false);
+        }
+        // Fixed-width UTC timestamps, so text order is time order.
+        let taken = cp
+            .taken_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let meta = serde_json::to_string(cp)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO checkpoints (session_id, taken_at, meta, patch_key, untracked_key)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![cp.session_id, taken, meta, blobs.patch_key, blobs.untracked_key],
+        )?;
+        let newest: String = tx.query_row(
+            "SELECT MAX(taken_at) FROM checkpoints WHERE session_id = ?1",
+            [&cp.session_id],
+            |r| r.get(0),
+        )?;
+        if newest == taken {
+            tx.execute(
+                "UPDATE sessions SET repo_remote = ?2, repo_name = ?3, head_commit = ?4,
+                     branch = COALESCE(?5, branch), has_dirty_patch = ?6
+                 WHERE session_id = ?1",
+                params![
+                    cp.session_id,
+                    cp.repo_remote,
+                    cp.repo_remote.as_deref().map(repo_name),
+                    cp.head_commit,
+                    cp.branch,
+                    cp.is_dirty(),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// A session's checkpoints, newest first, with their blob keys.
+    pub fn checkpoints(&self, session_id: &str) -> Result<Vec<(GitCheckpoint, CheckpointBlobs)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT meta, patch_key, untracked_key FROM checkpoints
+             WHERE session_id = ?1 ORDER BY taken_at DESC",
+        )?;
+        let rows = stmt.query_map([session_id], |r| {
+            let meta: String = r.get(0)?;
+            let cp: GitCheckpoint = serde_json::from_str(&meta).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok((
+                cp,
+                CheckpointBlobs {
+                    patch_key: r.get(1)?,
+                    untracked_key: r.get(2)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Marks every active or idle session on `pod` crashed. Returns how many.
     pub fn mark_pod_crashed(&self, pod: &str) -> Result<usize> {
         Ok(self.conn.execute(
@@ -477,6 +568,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cat.get("s").unwrap().unwrap().message_count, 1);
+    }
+
+    fn checkpoint(at_ms: i64, head: &str, dirty: bool) -> GitCheckpoint {
+        GitCheckpoint {
+            session_id: "s".into(),
+            taken_at: DateTime::from_timestamp_millis(at_ms).unwrap(),
+            cwd: "/w/app".into(),
+            repo_root: "/w/app".into(),
+            repo_remote: Some("git@github.com:o/oxide-route.git".into()),
+            branch: Some("feat".into()),
+            head_commit: Some(head.into()),
+            patch_bytes: if dirty { 10 } else { 0 },
+            untracked_bytes: 0,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn checkpoints_update_the_session_from_the_newest() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        let blobs = CheckpointBlobs::default();
+        // Unknown session: refused, nothing stored.
+        assert!(
+            !cat.add_checkpoint(&checkpoint(1_000, "aaa", true), &blobs)
+                .unwrap()
+        );
+        assert!(cat.checkpoints("s").unwrap().is_empty());
+
+        commit(&mut cat, "p0", 0, 0, 10, &SessionMetaUpdate::default()).unwrap();
+        assert!(
+            cat.add_checkpoint(&checkpoint(2_000, "bbb", true), &blobs)
+                .unwrap()
+        );
+        // An older one arriving late is kept but does not win.
+        assert!(
+            cat.add_checkpoint(&checkpoint(1_000, "aaa", false), &blobs)
+                .unwrap()
+        );
+
+        let r = cat.get("s").unwrap().unwrap();
+        assert_eq!(r.head_commit.as_deref(), Some("bbb"));
+        assert_eq!(r.branch.as_deref(), Some("feat"));
+        assert!(r.has_dirty_patch);
+        let cps = cat.checkpoints("s").unwrap();
+        assert_eq!(
+            cps.iter()
+                .map(|c| c.0.head_commit.clone().unwrap())
+                .collect::<Vec<_>>(),
+            ["bbb", "aaa"]
+        );
+        // The repo filter now finds it.
+        let q = SessionQuery {
+            repo: Some("oxide-route".into()),
+            ..Default::default()
+        };
+        assert_eq!(cat.query(&q).unwrap().len(), 1);
     }
 
     #[test]

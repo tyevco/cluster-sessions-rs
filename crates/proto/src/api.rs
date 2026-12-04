@@ -24,6 +24,16 @@ pub const DEFAULT_PORT: u16 = 9499;
 /// Largest uncompressed chunk the server accepts.
 pub const MAX_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Parts of a checkpoint upload (`multipart/form-data`): [`PART_META`] is the
+/// [`GitCheckpoint`] as JSON; the blobs are present only when non-empty and
+/// within their caps.
+pub const PART_META: &str = "meta";
+/// zstd of `git diff --binary HEAD`.
+pub const PART_PATCH: &str = "patch";
+/// zstd of a tar of the untracked, non-ignored files, paths relative to the
+/// repo root.
+pub const PART_UNTRACKED: &str = "untracked";
+
 /// Headers of a chunk upload. The body is the zstd-compressed byte range
 /// `[offset-start, offset-end)` of the transcript, ending on a newline. The
 /// server reads catalog metadata from the lines themselves

@@ -5,6 +5,7 @@
 //! Next: git checkpoints, the CLI commands, then the hydrator.
 
 pub mod cli;
+pub mod git_snap;
 pub mod scan;
 pub mod tailer;
 

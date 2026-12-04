@@ -8,9 +8,10 @@ It is the third piece next to [`herdr-cluster`](https://github.com/tyevco/herdr-
 (one herdr-core over many pods) and
 [`cluster-swap-rs`](https://github.com/tyevco/cluster-swap-rs) (shared Claude accounts).
 
-> **Status:** incremental backup works end to end: the agent streams
-> transcripts, the server stores and catalogs them (`local` or `s3`). Not yet
-> built: git checkpoints, the pod watcher, the `csess` commands, restore.
+> **Status:** backup and git checkpoints work end to end: the agent streams
+> transcripts and checkpoints each session's working tree, and the server
+> stores and catalogs both (`local` or `s3`). Not yet built: the pod watcher,
+> the `csess` commands, restore.
 
 ## Why
 
