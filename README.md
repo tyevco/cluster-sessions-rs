@@ -8,7 +8,9 @@ It is the third piece next to [`herdr-cluster`](https://github.com/tyevco/herdr-
 (one herdr-core over many pods) and
 [`cluster-swap-rs`](https://github.com/tyevco/cluster-swap-rs) (shared Claude accounts).
 
-> **Status:** design only. No code yet.
+> **Status:** scaffolding. `cluster-sessions-proto` is done (types, `cwd`
+> encoding, transcript metadata). The server and agent run but answer
+> "not implemented yet".
 
 ## Why
 
@@ -45,8 +47,8 @@ herdr-cluster can re-run a command on another pod (`cluster.resume` with
   `X-Prev-Sha256`; the local offset advances only after `200 OK`.
 - If a file shrinks (rewrite or compaction), it starts a new generation from
   offset 0.
-- Also backs up subagent transcripts (`<session-uuid>/…`) and
-  `~/.claude/todos/<session-uuid>*.json`.
+- Also backs up the session's `<session-uuid>/` folder (subagent
+  transcripts, tool output).
 
 **Git checkpoints** (`git_snap.rs`)
 
@@ -76,7 +78,7 @@ herdr-cluster can re-run a command on another pod (`cluster.resume` with
    check out `HEAD` (on `csess-restore/<id>` if detached), apply the patch with
    `git apply --3way` and unpack untracked files. On a conflict, write
    `<cwd>/.csess-recovery.patch` instead of failing.
-3. Write the transcript, subagent and todo files atomically (temp → fsync →
+3. Write the transcript and its `<session-uuid>/` folder atomically (temp → fsync →
    rename, dir mode 0700).
 4. With `--launch`, start `claude --resume <id>` through herdr-cluster on that
    pod and return the terminal address.
@@ -121,15 +123,34 @@ csess restore <session-id> [--target-pod POD] [--no-git-patch] [--launch]
 Build order: proto → server → tailer + git_snap → hydrator, pod watcher, CLI and
 a kill-a-pod-then-restore integration test → `deploy/` manifests.
 
-## To verify before building
+## Claude Code format notes
 
-- **`cwd` encoding.** Claude Code turns every non-alphanumeric character into
-  `-` (`/work/my_app.rs` → `-work-my-app-rs`), not just `/`. Check against a
-  current build, and reuse `cswap-core` if it already has the helper.
-- **`sessions-index.json`.** Confirm current Claude Code builds still write and
-  read it before the hydrator depends on it.
+Checked against current builds (2026-12):
+
+- **`cwd` encoding:** every non-alphanumeric character becomes `-`
+  (`/Users/me/.config` → `-Users-me--config`). See
+  `cluster_sessions_proto::paths`.
+- **No `sessions-index.json`.** Claude Code finds a session from its `.jsonl`
+  alone, so the hydrator only writes the transcript and its `<uuid>/` folder.
+- **No `~/.claude/todos/`.** Per-session state sits in
+  `projects/<encoded-cwd>/<uuid>/`.
+- **Metadata lines:** `cwd` and `gitBranch` on user/assistant lines,
+  `message.model` on assistant lines, `aiTitle` on `ai-title` lines.
+
+## Open questions
+
+- **Long paths:** whether Claude Code shortens very long encoded names. The
+  longest seen is 171 characters, unshortened.
 - **Overlap with herdr-cluster.** `cluster.resume` already clones
   `repo_remote` on relocate. Decide which side owns workspace prep, so the two
   don't clone into the same `cwd`.
 - **Secrets in transcripts.** Backups hold whatever the sessions saw. The blob
   store needs the same care as the account Secrets.
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+```
