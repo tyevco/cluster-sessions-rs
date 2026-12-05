@@ -14,7 +14,8 @@ use std::process::{Command, Stdio};
 
 use chrono::Utc;
 use cluster_sessions_proto::{
-    ALWAYS_EXCLUDED_DIRS, DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES, GitCheckpoint,
+    ALWAYS_EXCLUDED_DIRS, DEFAULT_MAX_BUNDLE_BYTES, DEFAULT_MAX_PATCH_BYTES,
+    DEFAULT_MAX_UNTRACKED_BYTES, GitCheckpoint,
 };
 
 /// Raw output read past this multiple of a cap is not worth compressing:
@@ -25,6 +26,7 @@ const RAW_FACTOR: u64 = 20;
 pub struct Limits {
     pub max_patch: u64,
     pub max_untracked: u64,
+    pub max_bundle: u64,
 }
 
 impl Default for Limits {
@@ -32,6 +34,7 @@ impl Default for Limits {
         Self {
             max_patch: DEFAULT_MAX_PATCH_BYTES,
             max_untracked: DEFAULT_MAX_UNTRACKED_BYTES,
+            max_bundle: DEFAULT_MAX_BUNDLE_BYTES,
         }
     }
 }
@@ -43,6 +46,9 @@ pub struct Snapshot {
     pub patch: Option<Vec<u8>>,
     /// zstd of a tar of untracked files; `None` when there are none or over the cap.
     pub untracked: Option<Vec<u8>>,
+    /// zstd of a git bundle of the commits no remote has; `None` when
+    /// everything is pushed, or over the cap.
+    pub bundle: Option<Vec<u8>>,
 }
 
 /// Checkpoints the repo `cwd` is in. `Ok(None)` when `cwd` is not in a git
@@ -89,6 +95,28 @@ pub fn take(session_id: &str, cwd: &Path, limits: Limits) -> anyhow::Result<Opti
         },
     };
 
+    // Commits no remote branch has (every commit, without a remote).
+    let unpushed: u32 = match &head {
+        Some(_) => git_line(
+            &root,
+            &["rev-list", "--count", "HEAD", "--not", "--remotes"],
+        )
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0),
+        None => 0,
+    };
+    let bundle = if unpushed > 0 {
+        match unpushed_bundle(&root, limits.max_bundle)? {
+            Some(z) => Some(z),
+            None => {
+                truncated = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let meta = GitCheckpoint {
         session_id: session_id.to_owned(),
         taken_at: Utc::now(),
@@ -99,13 +127,31 @@ pub fn take(session_id: &str, cwd: &Path, limits: Limits) -> anyhow::Result<Opti
         head_commit: head,
         patch_bytes: patch.as_ref().map_or(0, |p| p.len() as u64),
         untracked_bytes: untracked.as_ref().map_or(0, |u| u.len() as u64),
+        unpushed_commits: unpushed,
+        bundle_bytes: bundle.as_ref().map_or(0, |b| b.len() as u64),
         truncated,
     };
     Ok(Some(Snapshot {
         meta,
         patch,
         untracked,
+        bundle,
     }))
+}
+
+/// A zstd bundle of `HEAD --not --remotes`, or `None` over `max`.
+fn unpushed_bundle(root: &Path, max: u64) -> anyhow::Result<Option<Vec<u8>>> {
+    // `git bundle create -` writes to stdout; read at most RAW_FACTOR x max.
+    let args: Vec<String> = ["bundle", "create", "-", "HEAD", "--not", "--remotes"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let Some(raw) = git_capped(root, &args, max * RAW_FACTOR)? else {
+        return Ok(None);
+    };
+    // A pack is already compressed; zstd mostly frames it like the other blobs.
+    let z = zstd::encode_all(&raw[..], 3)?;
+    Ok((z.len() as u64 <= max).then_some(z))
 }
 
 /// The uncommitted changes exactly as a checkpoint records them (before
@@ -358,6 +404,7 @@ mod tests {
             Limits {
                 max_patch: 10_000,
                 max_untracked: 10_000,
+                max_bundle: 10_000,
             },
         )
         .unwrap()
@@ -365,6 +412,35 @@ mod tests {
         assert!(s.meta.truncated);
         assert!(s.patch.is_none() && s.untracked.is_none());
         assert!(s.meta.head_commit.is_some(), "HEAD is still recorded");
+    }
+
+    #[test]
+    fn unpushed_commits_travel_in_a_bundle() {
+        let d = repo();
+        // repo() has a remote URL but nothing was ever pushed: both commits
+        // count, and the bundle holds them.
+        let s = take("s", d.path(), Limits::default()).unwrap().unwrap();
+        assert_eq!(s.meta.unpushed_commits, 1);
+        let b = zstd::decode_all(&s.bundle.unwrap()[..]).unwrap();
+        assert!(b.starts_with(b"# v2 git bundle") || b.starts_with(b"# v3 git bundle"));
+        assert!(s.meta.bundle_bytes > 0);
+
+        // Pushed to a real remote: nothing left to carry.
+        let remote = tempfile::tempdir().unwrap();
+        sh(remote.path(), &["init", "-q", "--bare", "-b", "main"]);
+        sh(
+            d.path(),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                remote.path().to_str().unwrap(),
+            ],
+        );
+        sh(d.path(), &["push", "-q", "origin", "main"]);
+        let s = take("s", d.path(), Limits::default()).unwrap().unwrap();
+        assert_eq!((s.meta.unpushed_commits, s.meta.bundle_bytes), (0, 0));
+        assert!(s.bundle.is_none());
     }
 
     #[test]

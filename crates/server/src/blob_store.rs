@@ -71,6 +71,7 @@ pub enum CheckpointPart {
     Meta,
     Patch,
     Untracked,
+    Bundle,
 }
 
 pub fn checkpoint_key(session_id: &str, taken_at: DateTime<Utc>, part: CheckpointPart) -> String {
@@ -78,6 +79,7 @@ pub fn checkpoint_key(session_id: &str, taken_at: DateTime<Utc>, part: Checkpoin
         CheckpointPart::Meta => "meta.json",
         CheckpointPart::Patch => "patch.diff.zst",
         CheckpointPart::Untracked => "untracked.tar.zst",
+        CheckpointPart::Bundle => "unpushed.bundle.zst",
     };
     format!("{session_id}/ckpt-{}/{file}", taken_at.timestamp_millis())
 }

@@ -217,7 +217,7 @@ async fn never_touches_a_dirty_repo_already_there() {
 }
 
 #[tokio::test]
-async fn an_unpushed_head_is_reported_and_the_work_saved_aside() {
+async fn unpushed_commits_come_back_from_the_checkpoint() {
     let w = world(true).await;
     crash_old_pod(&w);
     std::fs::remove_dir_all(&w.work).unwrap();
@@ -226,16 +226,82 @@ async fn an_unpushed_head_is_reported_and_the_work_saved_aside() {
         .await
         .unwrap();
     assert!(
-        report.steps.iter().any(|s| s.contains("not on the remote")),
+        report
+            .steps
+            .iter()
+            .any(|s| s.contains("restored 1 unpushed commit")),
         "{:#?}",
         report.steps
     );
-    assert!(report.recovery.is_some());
-    assert!(
-        !w.work.join("local.rs").exists(),
-        "the unpushed commit cannot come back"
+    assert_eq!(report.recovery, None, "{:#?}", report.steps);
+    // The unpushed commit, the branch at it, and the work on top.
+    assert_eq!(git(&w.work, &["rev-parse", "HEAD"]), w.head);
+    assert_eq!(git(&w.work, &["symbolic-ref", "--short", "HEAD"]), "main");
+    assert_eq!(
+        std::fs::read_to_string(w.work.join("local.rs")).unwrap(),
+        "fn local() {}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(w.work.join("lib.rs")).unwrap(),
+        "fn a() { b() }\n"
     );
     assert_eq!(restored_transcript(&w), w.transcript);
+}
+
+#[tokio::test]
+async fn a_repo_without_a_remote_is_rebuilt_from_its_commits() {
+    let w = world(false).await;
+    // No remote at all: two local commits, then uncommitted work.
+    let lonely = w.work.parent().unwrap().join("lonely");
+    std::fs::create_dir_all(&lonely).unwrap();
+    git(&lonely, &["init", "-q", "-b", "trunk"]);
+    std::fs::write(lonely.join("a.txt"), "one\n").unwrap();
+    git(&lonely, &["add", "."]);
+    git(&lonely, &["commit", "-q", "-m", "one"]);
+    std::fs::write(lonely.join("a.txt"), "two\n").unwrap();
+    git(&lonely, &["commit", "-q", "-am", "two"]);
+    let head = git(&lonely, &["rev-parse", "HEAD"]);
+    std::fs::write(lonely.join("a.txt"), "three\n").unwrap();
+
+    // A second session in that folder, checkpointed on the old pod.
+    let id = "11111111-2222-3333-4444-555555555555";
+    let cwd = lonely.to_str().unwrap();
+    let enc = cluster_sessions_proto::paths::encode_project_dir(cwd);
+    let dir = w.old_cfg.join("projects").join(&enc);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{id}.jsonl"));
+    std::fs::write(
+        &path,
+        format!("{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":\"hi\"}}}}\n"),
+    )
+    .unwrap();
+    let mut cfg = TailerConfig::new(w.server.clone(), "w0".into(), w.old_cfg.clone());
+    cfg.token = Some(TOKEN.into());
+    let mut t = Tailer::new(cfg).unwrap();
+    t.sync_path(&path).await.unwrap();
+    assert!(t.snapshot_now(&path).await.unwrap());
+    crash_old_pod(&w);
+    std::fs::remove_dir_all(&lonely).unwrap();
+
+    let (_, report) = restore_into(&client(&w), id, "w1", w.new_cfg.clone(), false, false)
+        .await
+        .unwrap();
+    assert!(
+        report
+            .steps
+            .iter()
+            .any(|s| s.contains("rebuilt the repo") && s.contains("2 saved commit")),
+        "{:#?}",
+        report.steps
+    );
+    assert_eq!(git(&lonely, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&lonely, &["symbolic-ref", "--short", "HEAD"]), "trunk");
+    assert_eq!(git(&lonely, &["log", "--format=%s"]), "two\none");
+    assert_eq!(
+        std::fs::read_to_string(lonely.join("a.txt")).unwrap(),
+        "three\n"
+    );
+    assert!(git(&lonely, &["remote"]).is_empty(), "no leftover origin");
 }
 
 #[tokio::test]

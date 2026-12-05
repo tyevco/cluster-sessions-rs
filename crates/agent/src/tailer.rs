@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use cluster_sessions_proto::api::{PART_META, PART_PATCH, PART_UNTRACKED, headers};
+use cluster_sessions_proto::api::{PART_BUNDLE, PART_META, PART_PATCH, PART_UNTRACKED, headers};
 use cluster_sessions_proto::paths::session_id_of;
 use cluster_sessions_proto::transcript::{SessionMetaUpdate, complete_prefix_len};
 use cluster_sessions_proto::{
@@ -255,6 +255,9 @@ impl Tailer {
         }
         if let Some(u) = snap.untracked {
             form = form.part(PART_UNTRACKED, reqwest::multipart::Part::bytes(u));
+        }
+        if let Some(b) = snap.bundle {
+            form = form.part(PART_BUNDLE, reqwest::multipart::Part::bytes(b));
         }
         let url = self.url(&format!("/sessions/{}/checkpoint", state.session_id));
         let resp = self
