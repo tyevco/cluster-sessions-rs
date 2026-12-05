@@ -79,6 +79,13 @@ pub fn router(state: Arc<AppState>) -> Router {
                 (DEFAULT_MAX_PATCH_BYTES + DEFAULT_MAX_UNTRACKED_BYTES) as usize + 1024 * 1024,
             )),
         )
+        .route("/sessions/{id}/transcript", get(download_transcript))
+        .route(
+            "/sessions/{id}/checkpoint/{part}",
+            get(download_checkpoint_blob),
+        )
+        // Restore runs on the target pod (`csess restore`), which pulls the
+        // two downloads above; there is nothing for the server to push.
         .route("/sessions/{id}/restore", post(not_implemented))
         .layer(middleware::from_fn_with_state(state.clone(), require_token));
 
@@ -365,6 +372,56 @@ async fn list_sessions(
     Query(q): Query<SessionQuery>,
 ) -> ApiResult<Json<Vec<SessionRecord>>> {
     Ok(Json(state.catalog().query(&q)?))
+}
+
+/// `GET /v1/sessions/{id}/transcript`: the current generation, reassembled
+/// from its chunks, as plain JSON Lines.
+async fn download_transcript(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Response> {
+    let chunks = {
+        let cat = state.catalog();
+        let record = cat.get(&session_id)?.ok_or(ApiError::NotFound)?;
+        cat.chunks(&session_id, record.offset.generation)?
+    };
+    let mut out = Vec::new();
+    let mut at = 0u64;
+    for c in &chunks {
+        if c.offset_start != at {
+            return Err(ApiError::Internal(anyhow::anyhow!(
+                "backup of {session_id} has a gap at byte {at} (next chunk starts at {})",
+                c.offset_start
+            )));
+        }
+        let blob = state
+            .store
+            .get(&c.blob_key.as_str().into())
+            .await?
+            .bytes()
+            .await?;
+        out.extend(zstd::stream::decode_all(&blob[..]).map_err(anyhow::Error::from)?);
+        at = c.offset_end;
+    }
+    Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], out).into_response())
+}
+
+/// `GET /v1/sessions/{id}/checkpoint/{patch|untracked}`: a blob of the newest
+/// checkpoint, as uploaded (zstd).
+async fn download_checkpoint_blob(
+    State(state): State<Arc<AppState>>,
+    Path((session_id, part)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let newest = state.catalog().checkpoints(&session_id)?.into_iter().next();
+    let (_, blobs) = newest.ok_or(ApiError::NotFound)?;
+    let key = match part.as_str() {
+        PART_PATCH => blobs.patch_key,
+        PART_UNTRACKED => blobs.untracked_key,
+        _ => return Err(bad("part is patch or untracked")),
+    }
+    .ok_or(ApiError::NotFound)?;
+    let blob = state.store.get(&key.as_str().into()).await?.bytes().await?;
+    Ok(([(header::CONTENT_TYPE, "application/zstd")], blob).into_response())
 }
 
 async fn session_detail(

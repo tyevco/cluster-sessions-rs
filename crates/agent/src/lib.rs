@@ -6,6 +6,7 @@
 
 pub mod cli;
 pub mod git_snap;
+pub mod hydrator;
 pub mod scan;
 pub mod tailer;
 
