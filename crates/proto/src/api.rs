@@ -55,6 +55,13 @@ pub mod headers {
     /// The transcript's folder under `projects/`.
     pub const ENCODED_CWD: &str = "x-csess-encoded-cwd";
     pub const POD: &str = "x-csess-pod";
+    /// A file in the session's folder (`<uuid>/...`: subagent transcripts,
+    /// tool output), relative to it and percent-encoded. Absent: the session's
+    /// own transcript.
+    pub const FILE: &str = "x-csess-file";
+    /// `lines` (default): the chunk ends on a newline, as transcripts do.
+    /// `bytes`: any file, sent whole as a new generation when it changes.
+    pub const MODE: &str = "x-csess-mode";
     pub const NODE: &str = "x-csess-node";
 }
 
@@ -73,6 +80,59 @@ pub const CHUNK_HEADERS: &[&str] = &[
 pub struct Heartbeat {
     pub pod_name: String,
     pub node_name: Option<String>,
+}
+
+/// A file kept from a session's folder, as `GET /v1/sessions/{id}/files`
+/// lists them. Its content: `GET /v1/sessions/{id}/file?path=<path>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionFile {
+    /// Relative to the session's folder, `/`-separated.
+    pub path: String,
+    pub generation: u64,
+    pub len: u64,
+}
+
+/// A relative path inside a session's folder, or `None` if it could escape
+/// it (absolute, `..`, empty parts) or is empty.
+pub fn safe_session_path(path: &str) -> Option<&str> {
+    let ok = !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && path
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..");
+    ok.then_some(path)
+}
+
+/// Percent-encodes a session path for the `x-csess-file` header (headers
+/// must be ASCII): everything but letters, digits and `/._-~`.
+pub fn encode_path_header(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"/._-~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn decode_path_header(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Sent by an agent when it starts, and after it reconnects.
@@ -177,6 +237,39 @@ pub fn repo_name(remote: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_header_round_trip() {
+        for p in [
+            "subagents/agent-1.jsonl",
+            "tool output/naïve résumé.txt",
+            "a%b",
+        ] {
+            let e = encode_path_header(p);
+            assert!(e.is_ascii(), "{e}");
+            assert_eq!(decode_path_header(&e).as_deref(), Some(p));
+        }
+        assert_eq!(decode_path_header("bad%2"), None);
+    }
+
+    #[test]
+    fn session_paths_stay_inside_the_folder() {
+        assert_eq!(
+            safe_session_path("subagents/agent-1.jsonl"),
+            Some("subagents/agent-1.jsonl")
+        );
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../x",
+            "a//b",
+            "./a",
+            "a\\b",
+        ] {
+            assert_eq!(safe_session_path(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn repo_name_handles_remote_styles() {

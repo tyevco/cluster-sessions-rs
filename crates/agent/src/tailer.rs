@@ -77,6 +77,13 @@ struct FileState {
     last_checkpoint: Option<Instant>,
     /// Lines were backed up since the last checkpoint.
     grown: bool,
+    /// A file in the session's folder (`subagents/agent-1.jsonl`), relative
+    /// to it; `None` for the session's own transcript.
+    file: Option<String>,
+    /// Not JSON Lines: sent whole (a new generation) whenever it changes.
+    bytes_mode: bool,
+    /// Modification time when it was last fully backed up (bytes mode).
+    synced_mtime: Option<std::time::SystemTime>,
 }
 
 impl FileState {
@@ -88,7 +95,36 @@ impl FileState {
             cwd: None,
             last_checkpoint: None,
             grown: false,
+            file: None,
+            bytes_mode: false,
+            synced_mtime: None,
         }
+    }
+}
+
+/// Where a path under `projects/` belongs: a session's transcript
+/// (`<enc>/<uuid>.jsonl`, file `None`) or a file in its folder
+/// (`<enc>/<uuid>/<rel>`, file `Some(rel)`).
+fn classify(projects: &Path, path: &Path) -> Option<(String, String, Option<String>)> {
+    let rel = path.strip_prefix(projects).ok()?;
+    let parts: Vec<&str> = rel.iter().map(|c| c.to_str()).collect::<Option<_>>()?;
+    match parts.as_slice() {
+        [enc, name] => {
+            let id = session_id_of(Path::new(name))?;
+            Some((id.to_owned(), (*enc).to_owned(), None))
+        }
+        [enc, dir, rest @ ..]
+            if !rest.is_empty() && cluster_sessions_proto::paths::is_uuid(dir) =>
+        {
+            let file = rest.join("/");
+            // Editors' and Claude Code's own temporary files are not worth keeping.
+            if file.ends_with(".tmp") || file.contains("/.") || file.starts_with('.') {
+                return None;
+            }
+            cluster_sessions_proto::api::safe_session_path(&file)?;
+            Some(((*dir).to_owned(), (*enc).to_owned(), Some(file)))
+        }
+        _ => None,
     }
 }
 
@@ -178,9 +214,15 @@ impl Tailer {
     /// Syncs every transcript, picking up new ones. Errors are logged per
     /// file; one bad file doesn't stop the rest.
     pub async fn sync_all(&mut self) -> anyhow::Result<()> {
-        for f in scan_transcripts(&self.cfg.config_dir)? {
-            if let Err(e) = self.sync_path(&f.path).await {
-                tracing::warn!(path = %f.path.display(), error = %e, "sync failed");
+        // Transcripts first: a session's folder files need it on the server.
+        let transcripts: Vec<PathBuf> = scan_transcripts(&self.cfg.config_dir)?
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        let files = crate::scan::scan_session_files(&self.cfg.config_dir)?;
+        for path in transcripts.iter().chain(files.iter()) {
+            if let Err(e) = self.sync_path(path).await {
+                tracing::warn!(path = %path.display(), error = %e, "sync failed");
             }
         }
         Ok(())
@@ -193,7 +235,7 @@ impl Tailer {
             return Ok(());
         };
         let mut result = self.upload_pending(path, &mut state).await;
-        if result.is_ok() {
+        if result.is_ok() && state.file.is_none() {
             result = self.checkpoint(&mut state, false).await.map(|_| ());
         }
         self.files.insert(path.to_owned(), state);
@@ -284,35 +326,47 @@ impl Tailer {
         if let Some(s) = self.files.get(path) {
             return Some(s.clone());
         }
-        let session_id = session_id_of(path)?;
-        let dir = path.parent()?;
-        if dir.parent()? != self.projects_dir() {
-            return None;
-        }
-        Some(FileState::new(
-            session_id.to_owned(),
-            dir.file_name()?.to_str()?.to_owned(),
-            BackupOffset::default(),
-        ))
+        let (session_id, encoded_cwd, file) = classify(&self.projects_dir(), path)?;
+        let mut s = FileState::new(session_id, encoded_cwd, BackupOffset::default());
+        s.bytes_mode = file.as_ref().is_some_and(|f| !f.ends_with(".jsonl"));
+        s.file = file;
+        Some(s)
     }
 
     async fn upload_pending(&self, path: &Path, state: &mut FileState) -> anyhow::Result<()> {
         for _ in 0..MAX_UPLOADS_PER_SYNC {
-            let len = match std::fs::metadata(path) {
-                Ok(m) => m.len(),
+            let meta = match std::fs::metadata(path) {
+                Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
                 Err(e) => return Err(e.into()),
             };
+            let (len, mtime) = (meta.len(), meta.modified().ok());
             if len < state.offset.acked_offset {
-                tracing::info!(session = %state.session_id, "transcript shrank; new generation");
+                tracing::info!(session = %state.session_id, file = ?state.file, "file shrank; new generation");
                 state.offset = next_generation(state.offset);
+            } else if state.bytes_mode
+                && state.synced_mtime.is_some()
+                && mtime != state.synced_mtime
+            {
+                // Rewritten: send it whole again.
+                state.offset = next_generation(state.offset);
+                state.synced_mtime = None;
             }
-            let Some(chunk) = read_chunk(path, state.offset.acked_offset, len, self.cfg.max_chunk)?
-            else {
+            let chunk = if state.bytes_mode {
+                read_bytes(path, state.offset.acked_offset, len, self.cfg.max_chunk)?
+            } else {
+                read_chunk(path, state.offset.acked_offset, len, self.cfg.max_chunk)?
+            };
+            let Some(chunk) = chunk else {
+                if state.bytes_mode && state.offset.acked_offset == len {
+                    state.synced_mtime = mtime;
+                }
                 return Ok(());
             };
 
             match self.upload(state, &chunk).await? {
+                Upload::Later => return Ok(()),
+                Upload::Acked(offset) if state.file.is_some() => state.offset = offset,
                 Upload::Acked(offset) => {
                     state.offset = offset;
                     state.grown = true;
@@ -348,6 +402,17 @@ impl Tailer {
             .header(headers::ENCODED_CWD, &state.encoded_cwd)
             .header(headers::POD, &self.cfg.pod_name)
             .body(body);
+        if let Some(f) = &state.file {
+            req = req
+                .header(
+                    headers::FILE,
+                    cluster_sessions_proto::api::encode_path_header(f),
+                )
+                .header(
+                    headers::MODE,
+                    if state.bytes_mode { "bytes" } else { "lines" },
+                );
+        }
         if let Some(node) = &self.cfg.node_name {
             req = req.header(headers::NODE, node);
         }
@@ -355,6 +420,9 @@ impl Tailer {
         match resp.status() {
             s if s.is_success() => Ok(Upload::Acked(resp.json::<ChunkAck>().await?.offset)),
             StatusCode::CONFLICT => Ok(Upload::Conflict(resp.json::<ChunkAck>().await?.offset)),
+            // A folder file before the session's transcript reached the
+            // server: the next sync tries again.
+            StatusCode::NOT_FOUND if state.file.is_some() => Ok(Upload::Later),
             s => {
                 let text = resp.text().await.unwrap_or_default();
                 anyhow::bail!("chunk upload failed: {s}: {text}")
@@ -407,7 +475,7 @@ impl Tailer {
         loop {
             tokio::select! {
                 Some(path) = rx.recv() => {
-                    if session_id_of(&path).is_some() {
+                    if classify(&projects, &path).is_some() {
                         pending.insert(path);
                         debounce.as_mut().reset(tokio::time::Instant::now() + self.cfg.debounce);
                     }
@@ -441,6 +509,7 @@ impl Tailer {
 enum Upload {
     Acked(BackupOffset),
     Conflict(BackupOffset),
+    Later,
 }
 
 pub fn modified_within(path: &Path, window: Duration) -> bool {
@@ -509,6 +578,18 @@ fn next_generation(o: BackupOffset) -> BackupOffset {
         generation: o.generation + 1,
         acked_offset: 0,
     }
+}
+
+/// Up to `max` bytes of `path` from `start`, wherever they end (bytes mode).
+fn read_bytes(path: &Path, start: u64, len: u64, max: u64) -> anyhow::Result<Option<Vec<u8>>> {
+    if len <= start {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    file.take(max.min(len - start)).read_to_end(&mut buf)?;
+    Ok((!buf.is_empty()).then_some(buf))
 }
 
 /// The complete lines of `path` from `start`, at most `max` bytes unless a

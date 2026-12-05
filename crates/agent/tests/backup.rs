@@ -154,17 +154,23 @@ async fn an_agent_without_state_resumes_from_the_server() {
 }
 
 #[tokio::test]
-async fn ignores_files_that_are_not_top_level_transcripts() {
+async fn ignores_files_outside_sessions() {
     let server = start_server().await;
     let home = tempfile::tempdir().unwrap();
-    let sub = home.path().join(format!("projects/-workspace-app/{ID}"));
-    std::fs::create_dir_all(&sub).unwrap();
-    let nested = sub.join(format!("{ID}.jsonl"));
-    append(&nested, "{}\n");
-
-    let mut t = tailer(&server, "herdr-worker-0", home.path());
-    t.sync_path(&nested).await.unwrap();
-    assert_eq!(t.position(&nested), None);
+    let enc = home.path().join("projects/-workspace-app");
+    std::fs::create_dir_all(enc.join("memory")).unwrap();
+    // Claude Code's per-project notes and stray files are not sessions.
+    for p in [
+        enc.join("memory/notes.md"),
+        enc.join("notes.jsonl"),
+        enc.join("not-a-uuid/x.jsonl"),
+    ] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        append(&p, "{}\n");
+        let mut t = tailer(&server, "herdr-worker-0", home.path());
+        t.sync_path(&p).await.unwrap();
+        assert_eq!(t.position(&p), None, "{}", p.display());
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -413,4 +419,101 @@ async fn detail_opt(server: &str) -> Option<SessionDetail> {
         .ok()?;
     r.status().is_success().then_some(())?;
     r.json().await.ok()
+}
+
+async fn server_files(server: &str) -> Vec<cluster_sessions_proto::SessionFile> {
+    reqwest::Client::new()
+        .get(format!("{server}/v1/sessions/{ID}/files"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn server_file(server: &str, path: &str) -> Vec<u8> {
+    reqwest::Client::new()
+        .get(format!("{server}/v1/sessions/{ID}/file"))
+        .query(&[("path", path)])
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap()
+        .to_vec()
+}
+
+#[tokio::test]
+async fn the_session_folder_is_backed_up_file_by_file() {
+    let server = start_server().await;
+    let home = tempfile::tempdir().unwrap();
+    let path = transcript(home.path());
+    let folder = path.with_extension("");
+    std::fs::create_dir_all(folder.join("subagents")).unwrap();
+    std::fs::create_dir_all(folder.join("tool results")).unwrap();
+    let sub = folder.join("subagents/agent-1.jsonl");
+    let meta = folder.join("subagents/agent-1.meta.json");
+    let out = folder.join("tool results/naïve.txt");
+
+    // A folder file before the transcript exists on the server: skipped for now.
+    append(&sub, "{\"type\":\"user\"}\n");
+    let mut t = tailer(&server, "herdr-worker-0", home.path());
+    t.sync_path(&sub).await.unwrap();
+    assert_eq!(t.position(&sub).unwrap().acked_offset, 0);
+
+    append(&path, &user("/w", "hi"));
+    append(&sub, "{\"type\":\"assistant\",\"partial");
+    std::fs::write(&meta, b"{\"description\":\"first\"}").unwrap();
+    std::fs::write(&out, vec![7u8; 200]).unwrap();
+    t.sync_all().await.unwrap();
+
+    let files = server_files(&server).await;
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "subagents/agent-1.jsonl",
+            "subagents/agent-1.meta.json",
+            "tool results/naïve.txt"
+        ]
+    );
+    // JSON Lines: complete lines only, like the transcript.
+    assert_eq!(
+        server_file(&server, "subagents/agent-1.jsonl").await,
+        b"{\"type\":\"user\"}\n"
+    );
+    // Other files: whole, wherever they end (200 bytes > the 64-byte test chunk).
+    assert_eq!(
+        server_file(&server, "tool results/naïve.txt").await,
+        vec![7u8; 200]
+    );
+
+    // The line completes; a JSON file is rewritten (same length).
+    append(&sub, "}\n");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&meta, b"{\"description\":\"again\"}").unwrap();
+    t.sync_all().await.unwrap();
+    assert_eq!(
+        server_file(&server, "subagents/agent-1.jsonl").await,
+        std::fs::read(&sub).unwrap()
+    );
+    assert_eq!(
+        server_file(&server, "subagents/agent-1.meta.json").await,
+        b"{\"description\":\"again\"}"
+    );
+
+    // A restarted agent uploads nothing old and stays in step.
+    let mut t2 = tailer(&server, "herdr-worker-0", home.path());
+    t2.handshake().await.unwrap();
+    t2.sync_all().await.unwrap();
+    let after: Vec<(String, u64)> = server_files(&server)
+        .await
+        .into_iter()
+        .map(|f| (f.path, f.len))
+        .collect();
+    assert_eq!(after[0].1, std::fs::metadata(&sub).unwrap().len());
 }

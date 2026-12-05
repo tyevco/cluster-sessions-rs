@@ -14,17 +14,18 @@ use chrono::Utc;
 use cluster_sessions_proto::api::{
     MAX_CHUNK_BYTES, PART_BUNDLE, PART_META, PART_PATCH, PART_UNTRACKED, headers,
 };
+use cluster_sessions_proto::api::{decode_path_header, safe_session_path};
 use cluster_sessions_proto::paths::is_uuid;
 use cluster_sessions_proto::transcript::SessionMetaUpdate;
 use cluster_sessions_proto::{
     ChunkAck, DEFAULT_MAX_BUNDLE_BYTES, DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES,
-    GitCheckpoint, HandshakeRequest, HandshakeResponse, Heartbeat, SessionDetail, SessionQuery,
-    SessionRecord,
+    GitCheckpoint, HandshakeRequest, HandshakeResponse, Heartbeat, SessionDetail, SessionFile,
+    SessionQuery, SessionRecord,
 };
 use object_store::{ObjectStoreExt, PutPayload};
 use sha2::{Digest, Sha256};
 
-use crate::blob_store::{CheckpointPart, Store, checkpoint_key, chunk_key};
+use crate::blob_store::{CheckpointPart, Store, checkpoint_key, chunk_key, file_chunk_key};
 use crate::catalog::{Catalog, CatalogError, CheckpointBlobs, ChunkCommit, Placement, place_chunk};
 
 /// Lines of transcript returned by `GET /v1/sessions/{id}`.
@@ -83,6 +84,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             )),
         )
         .route("/sessions/{id}/transcript", get(download_transcript))
+        .route("/sessions/{id}/files", get(list_session_files))
+        .route("/sessions/{id}/file", get(download_session_file))
         .route(
             "/sessions/{id}/checkpoint/{part}",
             get(download_checkpoint_blob),
@@ -170,6 +173,10 @@ struct ChunkHeaders {
     encoded_cwd: String,
     pod: String,
     node: Option<String>,
+    /// A file in the session's folder; `None` for the transcript itself.
+    file: Option<String>,
+    /// Whole-file (`bytes`) uploads needn't end on a newline.
+    bytes_mode: bool,
 }
 
 fn chunk_headers(h: &HeaderMap) -> ApiResult<ChunkHeaders> {
@@ -196,7 +203,26 @@ fn chunk_headers(h: &HeaderMap) -> ApiResult<ChunkHeaders> {
         encoded_cwd: required(headers::ENCODED_CWD)?,
         pod: required(headers::POD)?,
         node: text(headers::NODE)?.filter(|n| !n.is_empty()),
+        file: match text(headers::FILE)? {
+            None => None,
+            Some(raw) => {
+                let p = decode_path_header(&raw).ok_or_else(|| bad("bad file path encoding"))?;
+                Some(
+                    safe_session_path(&p)
+                        .ok_or_else(|| bad("file path leaves the session folder"))?
+                        .to_owned(),
+                )
+            }
+        },
+        bytes_mode: match text(headers::MODE)?.as_deref() {
+            None | Some("lines") => false,
+            Some("bytes") => true,
+            Some(m) => return Err(bad(format!("unknown mode {m}"))),
+        },
     };
+    if parsed.bytes_mode && parsed.file.is_none() {
+        return Err(bad("bytes mode is for session-folder files only"));
+    }
     if parsed.offset_end <= parsed.offset_start {
         return Err(bad("empty or inverted range"));
     }
@@ -224,7 +250,7 @@ fn verify_chunk(body: &[u8], h: &ChunkHeaders) -> ApiResult<Vec<u8>> {
     if plain.len() != expected {
         return Err(bad("length does not match the offsets"));
     }
-    if plain.last() != Some(&b'\n') {
+    if !h.bytes_mode && plain.last() != Some(&b'\n') {
         return Err(bad("chunk does not end on a line"));
     }
     if hex::encode(Sha256::digest(&plain)) != h.sha256 {
@@ -244,6 +270,9 @@ async fn upload_chunk(
     }
     let h = chunk_headers(&hdrs)?;
     let plain = verify_chunk(&body, &h)?;
+    if let Some(path) = &h.file {
+        return upload_file_chunk(&state, &session_id, path, &h, body).await;
+    }
 
     let _guard = state.upload_lock.lock().await;
     let current = state.catalog().offset(&session_id)?;
@@ -274,6 +303,90 @@ async fn upload_chunk(
         now: Utc::now(),
     })?;
     Ok(Json(ChunkAck { offset }))
+}
+
+/// A chunk of a file in the session's folder: placed and stored like the
+/// transcript's, against that file's own position. The session must exist
+/// (its transcript is uploaded first).
+async fn upload_file_chunk(
+    state: &Arc<AppState>,
+    session_id: &str,
+    path: &str,
+    h: &ChunkHeaders,
+    body: Bytes,
+) -> ApiResult<Json<ChunkAck>> {
+    let _guard = state.upload_lock.lock().await;
+    if state.catalog().get(session_id)?.is_none() {
+        return Err(ApiError::NotFound);
+    }
+    let current = state.catalog().file_offset(session_id, path)?;
+    match place_chunk(current, h.generation, h.offset_start, h.offset_end) {
+        Placement::Append => {}
+        Placement::Duplicate(offset) => return Ok(Json(ChunkAck { offset })),
+        Placement::Conflict(offset) => return Err(ApiError::Conflict(ChunkAck { offset })),
+    }
+    let key = file_chunk_key(session_id, path, h.generation, h.offset_start);
+    state
+        .store
+        .put(&key.as_str().into(), PutPayload::from_bytes(body))
+        .await?;
+    let offset = state.catalog().commit_file_chunk(
+        session_id,
+        path,
+        h.generation,
+        h.offset_start,
+        h.offset_end,
+        &key,
+    )?;
+    Ok(Json(ChunkAck { offset }))
+}
+
+/// `GET /v1/sessions/{id}/files`: the session folder's backed-up files.
+async fn list_session_files(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> ApiResult<Json<Vec<SessionFile>>> {
+    Ok(Json(state.catalog().session_files(&session_id)?))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FileQuery {
+    path: String,
+}
+
+/// `GET /v1/sessions/{id}/file?path=...`: one file, its current generation
+/// reassembled.
+async fn download_session_file(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+    Query(q): Query<FileQuery>,
+) -> ApiResult<Response> {
+    let path = safe_session_path(&q.path).ok_or_else(|| bad("bad path"))?;
+    let chunks = {
+        let cat = state.catalog();
+        let off = cat
+            .file_offset(&session_id, path)?
+            .ok_or(ApiError::NotFound)?;
+        cat.file_chunks(&session_id, path, off.generation)?
+    };
+    let mut out = Vec::new();
+    let mut at = 0u64;
+    for c in &chunks {
+        if c.offset_start != at {
+            return Err(ApiError::Internal(anyhow::anyhow!(
+                "backup of {path} has a gap at byte {at}"
+            )));
+        }
+        let blob = state
+            .store
+            .get(&c.blob_key.as_str().into())
+            .await?
+            .bytes()
+            .await?;
+        out.extend(zstd::stream::decode_all(&blob[..]).map_err(anyhow::Error::from)?);
+        at = c.offset_end;
+    }
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], out).into_response())
 }
 
 /// `POST /v1/sessions/{id}/checkpoint`: the meta part plus optional blobs.
