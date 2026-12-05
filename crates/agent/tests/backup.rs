@@ -533,3 +533,46 @@ async fn the_session_folder_is_backed_up_file_by_file() {
         .collect();
     assert_eq!(after[0].1, std::fs::metadata(&sub).unwrap().len());
 }
+
+#[tokio::test]
+async fn a_pod_uses_its_own_token_file_re_read_on_every_request() {
+    use cluster_sessions_server::auth::StaticVerifier;
+    let mut state = AppState::new(
+        TOKEN.into(),
+        Catalog::open_in_memory().unwrap(),
+        Arc::new(InMemory::new()),
+    );
+    state.verifier = Some(Arc::new(StaticVerifier::new([
+        ("projected-1", "herdr-worker-0"),
+        ("projected-2", "herdr-worker-0"),
+    ])));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let state = Arc::new(state);
+    let app = router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let home = tempfile::tempdir().unwrap();
+    let token_file = home.path().join("token");
+    std::fs::write(&token_file, "projected-1\n").unwrap();
+    let path = transcript(home.path());
+    append(&path, &user("/workspace/app", "one"));
+    let mut cfg = TailerConfig::new(server.clone(), "herdr-worker-0".into(), home.path().into());
+    cfg.token_file = Some(token_file.clone());
+    let mut t = Tailer::new(cfg).unwrap();
+    t.handshake().await.unwrap();
+    t.sync_path(&path).await.unwrap();
+
+    // The kubelet rotates the token: the next request reads the new one.
+    std::fs::write(&token_file, "projected-2").unwrap();
+    append(&path, &user("/workspace/app", "two"));
+    t.sync_path(&path).await.unwrap();
+    let d = detail(&server).await;
+    assert_eq!(d.record.pod_name, "herdr-worker-0");
+    assert_eq!(d.record.message_count, 2);
+
+    // A stale or foreign token is refused.
+    std::fs::write(&token_file, "projected-1-expired").unwrap();
+    append(&path, &user("/workspace/app", "three"));
+    assert!(t.sync_path(&path).await.is_err());
+}

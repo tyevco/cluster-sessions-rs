@@ -12,15 +12,36 @@ pub enum StorageKind {
     S3,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AuthMode {
+    /// Worker pods present their own projected ServiceAccount token,
+    /// checked with a TokenReview; the shared token is the operator's.
+    K8s,
+    /// Only the shared token (tests, `--no-k8s`): every caller is the operator.
+    Shared,
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(name = "cluster-sessions-server", version, about)]
 pub struct Config {
     #[arg(long, env = "LISTEN", default_value = "0.0.0.0:9499")]
     pub listen: SocketAddr,
 
-    /// Bearer token agents and the CLI must present.
+    /// The operator's bearer token: full access. Never give it to worker pods.
     #[arg(long, env = "CLUSTER_SESSIONS_TOKEN", hide_env_values = true)]
     pub token: String,
+
+    /// How worker pods authenticate. Default: `k8s`, or `shared` with `--no-k8s`.
+    #[arg(long = "auth", env = "AUTH_MODE", value_enum)]
+    pub auth: Option<AuthMode>,
+
+    /// The user a worker pod's token must review as.
+    #[arg(
+        long,
+        env = "WORKER_SERVICE_ACCOUNT",
+        default_value = crate::auth::DEFAULT_WORKER_SERVICE_ACCOUNT
+    )]
+    pub worker_service_account: String,
 
     #[arg(long, env = "CSESS_STORAGE", value_enum, default_value = "local")]
     pub storage: StorageKind,
@@ -70,9 +91,29 @@ pub struct Config {
     pub herdr_cluster_addr: Option<String>,
 }
 
+impl Config {
+    pub fn auth_mode(&self) -> AuthMode {
+        self.auth.unwrap_or(if self.no_k8s {
+            AuthMode::Shared
+        } else {
+            AuthMode::K8s
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_defaults_follow_no_k8s() {
+        let c = Config::try_parse_from(["srv", "--token", "t"]).unwrap();
+        assert_eq!(c.auth_mode(), AuthMode::K8s);
+        let c = Config::try_parse_from(["srv", "--token", "t", "--no-k8s"]).unwrap();
+        assert_eq!(c.auth_mode(), AuthMode::Shared);
+        let c = Config::try_parse_from(["srv", "--token", "t", "--auth", "shared"]).unwrap();
+        assert_eq!(c.auth_mode(), AuthMode::Shared);
+    }
 
     #[test]
     fn s3_needs_a_bucket() {

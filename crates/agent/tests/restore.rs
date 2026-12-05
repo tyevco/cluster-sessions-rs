@@ -146,6 +146,7 @@ fn client(w: &World) -> ClientArgs {
     ClientArgs {
         server: w.server.clone(),
         token: Some(TOKEN.into()),
+        token_file: None,
         pod_name: Some("w1".into()),
     }
 }

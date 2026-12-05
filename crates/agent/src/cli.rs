@@ -39,6 +39,12 @@ pub struct ClientArgs {
     )]
     pub token: Option<String>,
 
+    /// A file holding the token, re-read on every request (in worker pods:
+    /// the projected ServiceAccount token, audience `cluster-sessions`).
+    /// Wins over `--token`.
+    #[arg(long, env = "CLUSTER_SESSIONS_TOKEN_FILE", global = true)]
+    pub token_file: Option<std::path::PathBuf>,
+
     /// This pod's name. Falls back to `HOSTNAME`.
     #[arg(long, env = "POD_NAME", global = true)]
     pub pod_name: Option<String>,
@@ -182,6 +188,7 @@ async fn snapshot(client: &ClientArgs, prefix: Option<&str>) -> anyhow::Result<(
         .ok_or_else(|| anyhow::anyhow!("set POD_NAME (or HOSTNAME)"))?;
     let mut cfg = TailerConfig::new(client.server.clone(), pod, crate::claude_config_dir()?);
     cfg.token = client.token.clone();
+    cfg.token_file = client.token_file.clone();
     let found = scan_transcripts(&cfg.config_dir)?;
     let targets: Vec<_> = match prefix {
         Some(p) => {
@@ -437,6 +444,7 @@ struct Api {
     http: reqwest::Client,
     base: String,
     token: Option<String>,
+    token_file: Option<std::path::PathBuf>,
 }
 
 impl Api {
@@ -447,7 +455,12 @@ impl Api {
                 .build()?,
             base: c.server.trim_end_matches('/').to_owned(),
             token: c.token.clone(),
+            token_file: c.token_file.clone(),
         })
+    }
+
+    fn authorize(&self, req: reqwest::RequestBuilder) -> anyhow::Result<reqwest::RequestBuilder> {
+        crate::authorize(req, self.token.as_deref(), self.token_file.as_deref())
     }
 
     async fn get<T: serde::de::DeserializeOwned>(
@@ -455,13 +468,11 @@ impl Api {
         path: &str,
         query: &impl serde::Serialize,
     ) -> anyhow::Result<T> {
-        let mut req = self
-            .http
-            .get(format!("{}/v1{path}", self.base))
-            .query(query);
-        if let Some(t) = &self.token {
-            req = req.bearer_auth(t);
-        }
+        let req = self.authorize(
+            self.http
+                .get(format!("{}/v1{path}", self.base))
+                .query(query),
+        )?;
         let resp = req.send().await?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
@@ -475,13 +486,11 @@ impl Api {
 
     /// A raw download of at most `cap` bytes; `None` on 404.
     async fn bytes(&self, path: &str, cap: u64) -> anyhow::Result<Option<Vec<u8>>> {
-        let mut req = self
-            .http
-            .get(format!("{}/v1{path}", self.base))
-            .timeout(Duration::from_secs(300));
-        if let Some(t) = &self.token {
-            req = req.bearer_auth(t);
-        }
+        let req = self.authorize(
+            self.http
+                .get(format!("{}/v1{path}", self.base))
+                .timeout(Duration::from_secs(300)),
+        )?;
         let mut resp = req.send().await?;
         match resp.status() {
             reqwest::StatusCode::NOT_FOUND => Ok(None),

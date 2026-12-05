@@ -46,6 +46,7 @@ async fn daemon(client: &ClientArgs, node_name: Option<String>) -> anyhow::Resul
         csess_agent::claude_config_dir()?,
     );
     cfg.token = client.token.clone();
+    cfg.token_file = client.token_file.clone();
     cfg.node_name = node_name.filter(|n| !n.is_empty());
     tracing::info!(pod = %cfg.pod_name, dir = %cfg.config_dir.display(), server = %cfg.server, "daemon starting");
 
