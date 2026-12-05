@@ -420,6 +420,7 @@ dependencies = [
  "kube",
  "object_store",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
