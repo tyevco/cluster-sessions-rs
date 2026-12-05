@@ -423,7 +423,7 @@ mod tests {
         assert_eq!(s.meta.unpushed_commits, 1);
         let b = zstd::decode_all(&s.bundle.unwrap()[..]).unwrap();
         assert!(b.starts_with(b"# v2 git bundle") || b.starts_with(b"# v3 git bundle"));
-        assert_eq!(s.meta.bundle_bytes > 0, true);
+        assert!(s.meta.bundle_bytes > 0);
 
         // Pushed to a real remote: nothing left to carry.
         let remote = tempfile::tempdir().unwrap();

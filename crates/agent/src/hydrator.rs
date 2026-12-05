@@ -186,17 +186,15 @@ fn workspace(
             let _ = git(&root, &["fetch", "-q", "origin", head]);
         }
         // Commits that were never pushed come from the checkpoint's bundle.
-        if !has_commit(&root, head) {
-            if let Some(bundle) = &input.bundle {
-                let file = bundle_file(bundle)?;
-                let fetched = git(&root, &["fetch", "-q", &file.to_string_lossy(), "HEAD"]);
-                let _ = std::fs::remove_file(&file);
-                if fetched.is_ok_and(|o| o.status.success()) && has_commit(&root, head) {
-                    r.step(format!(
-                        "restored {} unpushed commit(s) from the checkpoint",
-                        cp.unpushed_commits
-                    ));
-                }
+        if let (false, Some(bundle)) = (has_commit(&root, head), &input.bundle) {
+            let file = bundle_file(bundle)?;
+            let fetched = git(&root, &["fetch", "-q", &file.to_string_lossy(), "HEAD"]);
+            let _ = std::fs::remove_file(&file);
+            if fetched.is_ok_and(|o| o.status.success()) && has_commit(&root, head) {
+                r.step(format!(
+                    "restored {} unpushed commit(s) from the checkpoint",
+                    cp.unpushed_commits
+                ));
             }
         }
         if !has_commit(&root, head) {
