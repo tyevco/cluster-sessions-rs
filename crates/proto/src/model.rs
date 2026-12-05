@@ -96,6 +96,8 @@ pub const ALWAYS_EXCLUDED_DIRS: &[&str] = &[
 pub const DEFAULT_MAX_PATCH_BYTES: u64 = 10 * 1024 * 1024;
 /// Default cap on the compressed archive of untracked files.
 pub const DEFAULT_MAX_UNTRACKED_BYTES: u64 = 25 * 1024 * 1024;
+/// Default cap on the compressed bundle of unpushed commits.
+pub const DEFAULT_MAX_BUNDLE_BYTES: u64 = 50 * 1024 * 1024;
 
 /// What a checkpoint recorded. The patch and the untracked archive travel as
 /// separate blobs; this is their metadata.
@@ -117,6 +119,13 @@ pub struct GitCheckpoint {
     pub patch_bytes: u64,
     /// Compressed size of the untracked-files archive.
     pub untracked_bytes: u64,
+    /// Commits on HEAD that no remote branch has: they travel in a git
+    /// bundle, so a restore gets them back.
+    #[serde(default)]
+    pub unpushed_commits: u32,
+    /// Compressed size of that bundle, 0 when everything is pushed.
+    #[serde(default)]
+    pub bundle_bytes: u64,
     /// A blob went over its cap and was left out. The transcript and `HEAD`
     /// are still backed up.
     pub truncated: bool,

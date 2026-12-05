@@ -135,11 +135,15 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 );
 ";
 
+/// Columns added after the first release; each added when missing.
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[("checkpoints", "bundle_key", "TEXT")];
+
 /// Where a checkpoint's blobs are stored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckpointBlobs {
     pub patch_key: Option<String>,
     pub untracked_key: Option<String>,
+    pub bundle_key: Option<String>,
 }
 
 const RECORD_COLUMNS: &str = "session_id, pod_name, node_name, cwd, encoded_cwd, repo_remote, \
@@ -159,6 +163,16 @@ impl Catalog {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
+        for (table, column, ty) in ADDED_COLUMNS {
+            let has: bool = conn.query_row(
+                &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
+                [column],
+                |r| r.get(0),
+            )?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
+            }
+        }
         Ok(Self { conn })
     }
 
@@ -356,9 +370,9 @@ impl Catalog {
         let meta = serde_json::to_string(cp)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         tx.execute(
-            "INSERT OR REPLACE INTO checkpoints (session_id, taken_at, meta, patch_key, untracked_key)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![cp.session_id, taken, meta, blobs.patch_key, blobs.untracked_key],
+            "INSERT OR REPLACE INTO checkpoints (session_id, taken_at, meta, patch_key, untracked_key, bundle_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![cp.session_id, taken, meta, blobs.patch_key, blobs.untracked_key, blobs.bundle_key],
         )?;
         let newest: String = tx.query_row(
             "SELECT MAX(taken_at) FROM checkpoints WHERE session_id = ?1",
@@ -387,7 +401,7 @@ impl Catalog {
     /// A session's checkpoints, newest first, with their blob keys.
     pub fn checkpoints(&self, session_id: &str) -> Result<Vec<(GitCheckpoint, CheckpointBlobs)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT meta, patch_key, untracked_key FROM checkpoints
+            "SELECT meta, patch_key, untracked_key, bundle_key FROM checkpoints
              WHERE session_id = ?1 ORDER BY taken_at DESC",
         )?;
         let rows = stmt.query_map([session_id], |r| {
@@ -404,6 +418,7 @@ impl Catalog {
                 CheckpointBlobs {
                     patch_key: r.get(1)?,
                     untracked_key: r.get(2)?,
+                    bundle_key: r.get(3)?,
                 },
             ))
         })?;
@@ -614,6 +629,8 @@ mod tests {
             head_commit: Some(head.into()),
             patch_bytes: if dirty { 10 } else { 0 },
             untracked_bytes: 0,
+            unpushed_commits: 0,
+            bundle_bytes: 0,
             truncated: false,
         }
     }

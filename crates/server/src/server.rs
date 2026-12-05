@@ -12,13 +12,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use cluster_sessions_proto::api::{
-    MAX_CHUNK_BYTES, PART_META, PART_PATCH, PART_UNTRACKED, headers,
+    MAX_CHUNK_BYTES, PART_BUNDLE, PART_META, PART_PATCH, PART_UNTRACKED, headers,
 };
 use cluster_sessions_proto::paths::is_uuid;
 use cluster_sessions_proto::transcript::SessionMetaUpdate;
 use cluster_sessions_proto::{
-    ChunkAck, DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES, GitCheckpoint,
-    HandshakeRequest, HandshakeResponse, Heartbeat, SessionDetail, SessionQuery, SessionRecord,
+    ChunkAck, DEFAULT_MAX_BUNDLE_BYTES, DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES,
+    GitCheckpoint, HandshakeRequest, HandshakeResponse, Heartbeat, SessionDetail, SessionQuery,
+    SessionRecord,
 };
 use object_store::{ObjectStoreExt, PutPayload};
 use sha2::{Digest, Sha256};
@@ -76,7 +77,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/sessions/{id}/checkpoint",
             post(upload_checkpoint).layer(DefaultBodyLimit::max(
-                (DEFAULT_MAX_PATCH_BYTES + DEFAULT_MAX_UNTRACKED_BYTES) as usize + 1024 * 1024,
+                (DEFAULT_MAX_PATCH_BYTES + DEFAULT_MAX_UNTRACKED_BYTES + DEFAULT_MAX_BUNDLE_BYTES)
+                    as usize
+                    + 1024 * 1024,
             )),
         )
         .route("/sessions/{id}/transcript", get(download_transcript))
@@ -282,7 +285,7 @@ async fn upload_checkpoint(
     if !is_uuid(&session_id) {
         return Err(bad("session id is not a UUID"));
     }
-    let (mut meta, mut patch, mut untracked) = (None, None, None);
+    let (mut meta, mut patch, mut untracked, mut bundle) = (None, None, None, None);
     while let Some(field) = form
         .next_field()
         .await
@@ -302,6 +305,7 @@ async fn upload_checkpoint(
             }
             PART_PATCH => patch = Some(data),
             PART_UNTRACKED => untracked = Some(data),
+            PART_BUNDLE => bundle = Some(data),
             _ => {}
         }
     }
@@ -321,6 +325,12 @@ async fn upload_checkpoint(
             &untracked,
             meta.untracked_bytes,
             DEFAULT_MAX_UNTRACKED_BYTES,
+        ),
+        (
+            PART_BUNDLE,
+            &bundle,
+            meta.bundle_bytes,
+            DEFAULT_MAX_BUNDLE_BYTES,
         ),
     ] {
         let len = blob.as_ref().map_or(0, |b| b.len() as u64);
@@ -350,6 +360,7 @@ async fn upload_checkpoint(
             CheckpointPart::Untracked,
             &mut blobs.untracked_key,
         ),
+        (bundle, CheckpointPart::Bundle, &mut blobs.bundle_key),
     ] {
         if let Some(data) = blob.filter(|b| !b.is_empty()) {
             let key = checkpoint_key(&session_id, meta.taken_at, part);
@@ -417,7 +428,8 @@ async fn download_checkpoint_blob(
     let key = match part.as_str() {
         PART_PATCH => blobs.patch_key,
         PART_UNTRACKED => blobs.untracked_key,
-        _ => return Err(bad("part is patch or untracked")),
+        PART_BUNDLE => blobs.bundle_key,
+        _ => return Err(bad("part is patch, untracked or bundle")),
     }
     .ok_or(ApiError::NotFound)?;
     let blob = state.store.get(&key.as_str().into()).await?.bytes().await?;

@@ -36,6 +36,9 @@ pub const PART_PATCH: &str = "patch";
 /// zstd of a tar of the untracked, non-ignored files, paths relative to the
 /// repo root.
 pub const PART_UNTRACKED: &str = "untracked";
+/// zstd of `git bundle create - HEAD --not --remotes`: the commits on HEAD
+/// that no remote has (all of them in a repo without a remote).
+pub const PART_BUNDLE: &str = "bundle";
 
 /// Headers of a chunk upload. The body is the zstd-compressed byte range
 /// `[offset-start, offset-end)` of the transcript, ending on a newline. The
