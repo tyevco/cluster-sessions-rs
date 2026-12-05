@@ -103,6 +103,18 @@ Limits: commits that were never pushed are not in checkpoints. The restore
 says so and saves the uncommitted diff aside. Restoring the same session
 twice is a no-op.
 
+## Retention and compaction
+
+Every 10 minutes, a non-active session's backup chunks are merged into one
+object per stream (the transcript, each folder file). Hourly, retention:
+
+| Setting | Default | |
+|---|---|---|
+| `CSESS_KEEP_CHECKPOINTS` | 20 | newest checkpoints kept per session |
+| (always) | | chunks of superseded generations are dropped |
+| `CSESS_ARCHIVE_AFTER_DAYS` | 30 | idle/crashed sessions become `archived` (still restorable); 0 never |
+| `CSESS_DELETE_ARCHIVED_AFTER_DAYS` | 0 (never) | archived sessions deleted with all their backups |
+
 ## Storage
 
 | `CSESS_STORAGE` | Settings | Use |

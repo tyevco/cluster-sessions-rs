@@ -159,6 +159,15 @@ CREATE TABLE IF NOT EXISTS file_chunks (
 /// Columns added after the first release; each added when missing.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[("checkpoints", "bundle_key", "TEXT")];
 
+/// A checkpoint retention drops: session, taken_at, and its blob keys.
+type DoomedCheckpoint = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 /// Where a checkpoint's blobs are stored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckpointBlobs {
@@ -683,6 +692,140 @@ impl Catalog {
         Ok(Some(old.into_iter().filter(|k| k != blob_key).collect()))
     }
 
+    /// Retention: drops all but the newest `keep` checkpoints of every
+    /// session. Returns the dropped checkpoints' blob keys, to delete.
+    pub fn prune_checkpoints(&mut self, keep: usize) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let doomed: Vec<DoomedCheckpoint> = {
+            let mut stmt = tx.prepare(
+                "SELECT session_id, taken_at, patch_key, untracked_key, bundle_key FROM (
+                   SELECT *, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY taken_at DESC) AS n
+                   FROM checkpoints) WHERE n > ?1",
+            )?;
+            stmt.query_map([keep as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?
+        };
+        let mut keys = Vec::new();
+        for (id, taken, p, u, b) in doomed {
+            tx.execute(
+                "DELETE FROM checkpoints WHERE session_id = ?1 AND taken_at = ?2",
+                params![id, taken],
+            )?;
+            keys.extend([p, u, b].into_iter().flatten());
+        }
+        tx.commit()?;
+        Ok(keys)
+    }
+
+    /// Retention: drops the chunks of superseded generations (a transcript
+    /// or file that was rewritten); only the current one can be restored.
+    /// Returns their blob keys.
+    pub fn prune_old_generations(&mut self) -> Result<Vec<String>> {
+        let tx = self.conn.transaction()?;
+        let mut keys: Vec<String> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT c.blob_key FROM chunks c JOIN sessions s ON s.session_id = c.session_id
+                 WHERE c.generation < s.generation",
+            )?;
+            keys.extend(
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?,
+            );
+            let mut stmt = tx.prepare(
+                "SELECT c.blob_key FROM file_chunks c JOIN session_files f
+                   ON f.session_id = c.session_id AND f.path = c.path
+                 WHERE c.generation < f.generation",
+            )?;
+            keys.extend(
+                stmt.query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?,
+            );
+        }
+        tx.execute(
+            "DELETE FROM chunks WHERE EXISTS (SELECT 1 FROM sessions s
+               WHERE s.session_id = chunks.session_id AND chunks.generation < s.generation)",
+            [],
+        )?;
+        tx.execute(
+            "DELETE FROM file_chunks WHERE EXISTS (SELECT 1 FROM session_files f
+               WHERE f.session_id = file_chunks.session_id AND f.path = file_chunks.path
+                 AND file_chunks.generation < f.generation)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(keys)
+    }
+
+    /// Retention: idle or crashed sessions quiet since before `cutoff`
+    /// become archived. Returns how many.
+    pub fn archive_quiet(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, last_active_at FROM sessions WHERE status IN ('idle', 'crashed')",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|row| {
+                let (id, at) = row.ok()?;
+                (DateTime::parse_from_rfc3339(&at).ok()? < cutoff).then_some(id)
+            })
+            .collect();
+        for id in &ids {
+            self.conn.execute(
+                "UPDATE sessions SET status = 'archived' WHERE session_id = ?1 AND status IN ('idle', 'crashed')",
+                [id],
+            )?;
+        }
+        Ok(ids.len())
+    }
+
+    /// Retention: forgets archived sessions quiet since before `cutoff`,
+    /// with everything stored for them. Returns their blob keys.
+    pub fn delete_archived(&mut self, cutoff: DateTime<Utc>) -> Result<(usize, Vec<String>)> {
+        let ids: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT session_id, last_active_at FROM sessions WHERE status = 'archived'",
+            )?;
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .filter_map(|row| {
+                    let (id, at) = row.ok()?;
+                    (DateTime::parse_from_rfc3339(&at).ok()? < cutoff).then_some(id)
+                })
+                .collect()
+        };
+        let tx = self.conn.transaction()?;
+        let mut keys = Vec::new();
+        for id in &ids {
+            for sql in [
+                "SELECT blob_key FROM chunks WHERE session_id = ?1",
+                "SELECT blob_key FROM file_chunks WHERE session_id = ?1",
+                "SELECT patch_key FROM checkpoints WHERE session_id = ?1 AND patch_key IS NOT NULL",
+                "SELECT untracked_key FROM checkpoints WHERE session_id = ?1 AND untracked_key IS NOT NULL",
+                "SELECT bundle_key FROM checkpoints WHERE session_id = ?1 AND bundle_key IS NOT NULL",
+            ] {
+                let mut stmt = tx.prepare(sql)?;
+                keys.extend(
+                    stmt.query_map([id], |r| r.get(0))?
+                        .collect::<Result<Vec<String>, _>>()?,
+                );
+            }
+            for table in [
+                "chunks",
+                "file_chunks",
+                "session_files",
+                "checkpoints",
+                "pod_history",
+                "sessions",
+            ] {
+                tx.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [id])?;
+            }
+        }
+        tx.commit()?;
+        Ok((ids.len(), keys))
+    }
+
     /// Marks every active or idle session on `pod` crashed. Returns how many.
     pub fn mark_pod_crashed(&self, pod: &str) -> Result<usize> {
         Ok(self.conn.execute(
@@ -858,6 +1001,70 @@ mod tests {
             bundle_bytes: 0,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn retention_rules() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        let m = SessionMetaUpdate::default();
+        commit(&mut cat, "p", 0, 0, 10, &m).unwrap();
+        commit(&mut cat, "p", 0, 10, 20, &m).unwrap();
+        // Rewritten: generation 1 supersedes generation 0's two chunks.
+        commit(&mut cat, "p", 1, 0, 5, &m).unwrap();
+        let blobs = |n: &str| CheckpointBlobs {
+            patch_key: Some(format!("p{n}")),
+            ..Default::default()
+        };
+        for (i, ms) in [1_000, 2_000, 3_000].iter().enumerate() {
+            cat.add_checkpoint(&checkpoint(*ms, "h", true), &blobs(&i.to_string()))
+                .unwrap();
+        }
+
+        // The two oldest checkpoints go, newest kept.
+        assert_eq!(cat.prune_checkpoints(1).unwrap(), ["p1", "p0"]);
+        assert_eq!(cat.checkpoints("s").unwrap().len(), 1);
+        // Generation 0's chunks go; generation 1 stays.
+        assert_eq!(
+            cat.prune_old_generations().unwrap(),
+            ["s/gen-0/0", "s/gen-0/10"]
+        );
+        assert_eq!(cat.chunks("s", 1).unwrap().len(), 1);
+        assert!(cat.prune_old_generations().unwrap().is_empty());
+
+        // Active sessions are never archived; crashed and quiet ones are.
+        assert_eq!(
+            cat.archive_quiet(Utc::now() + chrono::Duration::seconds(1))
+                .unwrap(),
+            0
+        );
+        cat.mark_pod_crashed("p").unwrap();
+        assert_eq!(
+            cat.archive_quiet(Utc::now() - chrono::Duration::hours(1))
+                .unwrap(),
+            0,
+            "not quiet long enough"
+        );
+        assert_eq!(
+            cat.archive_quiet(Utc::now() + chrono::Duration::seconds(1))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            cat.get("s").unwrap().unwrap().status,
+            SessionStatus::Archived
+        );
+
+        // Deleting archived sessions takes everything stored for them.
+        let (n, mut keys) = cat
+            .delete_archived(Utc::now() + chrono::Duration::seconds(1))
+            .unwrap();
+        keys.sort();
+        assert_eq!(
+            (n, keys),
+            (1, vec!["p2".to_string(), "s/gen-1/0".to_string()])
+        );
+        assert!(cat.get("s").unwrap().is_none());
+        assert!(cat.checkpoints("s").unwrap().is_empty());
     }
 
     #[test]

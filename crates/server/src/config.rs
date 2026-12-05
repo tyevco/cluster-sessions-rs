@@ -51,6 +51,20 @@ pub struct Config {
     #[arg(long, env = "IDLE_AFTER_SECS", default_value_t = 600)]
     pub idle_after_secs: u64,
 
+    /// Checkpoints kept per session (the newest).
+    #[arg(long, env = "CSESS_KEEP_CHECKPOINTS", default_value_t = 20)]
+    pub keep_checkpoints: usize,
+
+    /// Idle or crashed sessions quiet this long become archived (still listed
+    /// and restorable). 0: never.
+    #[arg(long, env = "CSESS_ARCHIVE_AFTER_DAYS", default_value_t = 30)]
+    pub archive_after_days: u64,
+
+    /// Archived sessions quiet this long are deleted with all their backups.
+    /// 0 (the default): never delete.
+    #[arg(long, env = "CSESS_DELETE_ARCHIVED_AFTER_DAYS", default_value_t = 0)]
+    pub delete_archived_after_days: u64,
+
     /// herdr-cluster's client address, for picking restore targets and `--launch`.
     #[arg(long, env = "HERDR_CLUSTER_ADDR")]
     pub herdr_cluster_addr: Option<String>,
