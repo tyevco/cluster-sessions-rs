@@ -585,3 +585,18 @@ async fn a_pod_uses_its_own_token_file_re_read_on_every_request() {
     append(&path, &user("/workspace/app", "three"));
     assert!(t.sync_path(&path).await.is_err());
 }
+
+#[tokio::test]
+async fn a_folder_in_the_session_folder_is_not_synced_as_a_file() {
+    let server = start_server().await;
+    let home = tempfile::tempdir().unwrap();
+    let path = transcript(home.path());
+    append(&path, &user("/w", "hi"));
+    let dir = path.with_extension("").join("subagents");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut t = tailer(&server, "herdr-worker-0", home.path());
+    t.sync_all().await.unwrap();
+    // What the watcher reports when Claude Code creates the folder.
+    t.sync_path(&dir).await.unwrap();
+    assert!(t.position(&dir).is_none());
+}

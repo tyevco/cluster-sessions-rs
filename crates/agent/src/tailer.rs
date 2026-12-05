@@ -240,6 +240,13 @@ impl Tailer {
     /// Uploads whatever complete lines `path` has past its position.
     /// Paths that are not top-level transcripts are ignored.
     pub async fn sync_path(&mut self, path: &Path) -> anyhow::Result<()> {
+        // The watcher also reports folders created inside a session's folder
+        // (`<uuid>/subagents`): only files are synced, the folder's files
+        // arrive on their own.
+        if path.is_dir() {
+            self.files.remove(path);
+            return Ok(());
+        }
         let Some(mut state) = self.state_for(path) else {
             return Ok(());
         };
