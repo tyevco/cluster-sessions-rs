@@ -30,7 +30,9 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::{Caller, TokenVerifier};
 use crate::blob_store::{CheckpointPart, Store, checkpoint_key, chunk_key, file_chunk_key};
-use crate::catalog::{Catalog, CatalogError, CheckpointBlobs, ChunkCommit, Placement, place_chunk};
+use crate::catalog::{
+    Catalog, CatalogError, CheckpointBlobs, ChunkCommit, Placement, PodView, place_chunk,
+};
 
 /// Lines of transcript returned by `GET /v1/sessions/{id}`.
 /// Transcript lines `GET /v1/sessions/{id}` returns by default, and at most
@@ -419,6 +421,7 @@ async fn upload_chunk(
 
     let mut meta = SessionMetaUpdate::default();
     meta.observe_chunk(&plain);
+    let owner_slug = state.worker_pods.owner_slug(&h.pod);
     let offset = state.catalog().commit_chunk(&ChunkCommit {
         session_id: &session_id,
         pod_name: &h.pod,
@@ -429,6 +432,7 @@ async fn upload_chunk(
         offset_end: h.offset_end,
         blob_key: &key,
         meta: &meta,
+        owner_slug: owner_slug.as_deref(),
         now: Utc::now(),
     })?;
     Ok(Json(ChunkAck { offset }))
@@ -447,25 +451,26 @@ fn require_owner(state: &AppState, id: &str, pod: &str, must_exist: bool) -> Api
 }
 
 /// A session the caller may read: the operator any; a pod its own, and
-/// crashed or archived ones (which any pod may restore). Others look
-/// missing. The id must be a UUID.
+/// crashed or archived ones of its owner slug (which any pod of that owner
+/// may restore; an unowned pod: unowned ones). Others look missing. The id
+/// must be a UUID.
 fn readable(state: &AppState, caller: &Caller, id: &str) -> ApiResult<SessionRecord> {
     if !is_uuid(id) {
         return Err(bad("session id is not a UUID"));
     }
     let record = state.catalog().get(id)?.ok_or(ApiError::NotFound)?;
-    match caller.pod() {
-        Some(p)
-            if record.pod_name != p
-                && !matches!(
-                    record.status,
-                    cluster_sessions_proto::SessionStatus::Crashed
-                        | cluster_sessions_proto::SessionStatus::Archived
-                ) =>
-        {
-            Err(ApiError::NotFound)
-        }
-        _ => Ok(record),
+    let Some(p) = caller.pod() else {
+        return Ok(record);
+    };
+    let restorable = matches!(
+        record.status,
+        cluster_sessions_proto::SessionStatus::Crashed
+            | cluster_sessions_proto::SessionStatus::Archived
+    ) && record.owner_slug == state.worker_pods.owner_slug(p);
+    if record.pod_name == p || restorable {
+        Ok(record)
+    } else {
+        Err(ApiError::NotFound)
     }
 }
 
@@ -492,12 +497,18 @@ async fn claim_session(
             req.force,
         ),
     };
+    // A pod takes over only sessions of its own owner slug.
+    let slug = caller.pod().and_then(|p| state.worker_pods.owner_slug(p));
+    let by = caller.pod().map(|p| PodView {
+        pod: p,
+        owner_slug: slug.as_deref(),
+    });
     let _guard = state.upload_lock.lock().await;
     match state
         .catalog
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .claim(&session_id, &pod, force, Utc::now())?
+        .claim(&session_id, &pod, by, force, Utc::now())?
     {
         crate::catalog::Claim::Claimed => {}
         crate::catalog::Claim::NotFound => return Err(ApiError::NotFound),
@@ -740,7 +751,12 @@ async fn list_sessions(
     {
         return Err(bad("id_prefix is hex digits and '-'"));
     }
-    Ok(Json(state.catalog().query(&q, caller.pod())?))
+    let slug = caller.pod().and_then(|p| state.worker_pods.owner_slug(p));
+    let view = caller.pod().map(|p| PodView {
+        pod: p,
+        owner_slug: slug.as_deref(),
+    });
+    Ok(Json(state.catalog().query(&q, view)?))
 }
 
 /// `GET /v1/sessions/{id}/transcript`: the current generation, reassembled
@@ -1251,6 +1267,80 @@ mod tests {
             .await
             .0,
             StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn crashed_sessions_stay_with_their_owner() {
+        // w0 and w1 belong to alice, w2 to bob, w3 to nobody.
+        let mut st = AppState::new(
+            "secret".into(),
+            Catalog::open_in_memory().unwrap(),
+            Arc::new(InMemory::new()),
+        );
+        st.verifier = Some(Arc::new(crate::auth::StaticVerifier::new([
+            ("tok-w0", "herdr-worker-0"),
+            ("tok-w1", "herdr-worker-1"),
+            ("tok-w2", "herdr-worker-2"),
+            ("tok-w3", "herdr-worker-3"),
+        ])));
+        for (pod, slug) in [
+            ("herdr-worker-0", Some("alice")),
+            ("herdr-worker-1", Some("alice")),
+            ("herdr-worker-2", Some("bob")),
+            ("herdr-worker-3", None),
+        ] {
+            st.worker_pods.set_owner(pod, slug);
+        }
+        let st = Arc::new(st);
+        let app = router(st.clone());
+        let line = b"{\"type\":\"user\"}\n";
+        assert_eq!(
+            send(&app, as_pod(chunk_req(0, 0, line), "tok-w0")).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            st.catalog().get(ID).unwrap().unwrap().owner_slug.as_deref(),
+            Some("alice")
+        );
+        st.catalog().mark_pod_crashed("herdr-worker-0").unwrap();
+
+        let uri = format!("/v1/sessions/{ID}/transcript");
+        // Another owner's pod, and an unowned one: it doesn't exist.
+        for tok in ["tok-w2", "tok-w3"] {
+            assert_eq!(send(&app, get(&uri, tok)).await.0, StatusCode::NOT_FOUND);
+            let (_, body) = send(&app, get("/v1/sessions", tok)).await;
+            assert_eq!(&body[..], b"[]", "{tok}");
+            assert_eq!(
+                send(&app, claim(tok, "{}")).await.0,
+                StatusCode::NOT_FOUND,
+                "{tok}"
+            );
+        }
+        // The operator sees it, with its owner.
+        let (_, body) = send(&app, get("/v1/sessions", "secret")).await;
+        assert!(String::from_utf8_lossy(&body).contains(r#""owner_slug":"alice""#));
+        // The owner's other pod reads and restores it.
+        let (_, body) = send(&app, get("/v1/sessions", "tok-w1")).await;
+        assert_ne!(&body[..], b"[]");
+        assert_eq!(send(&app, get(&uri, "tok-w1")).await.0, StatusCode::OK);
+        assert_eq!(send(&app, claim("tok-w1", "{}")).await.0, StatusCode::OK);
+        assert_eq!(
+            st.catalog().owner(ID).unwrap().as_deref(),
+            Some("herdr-worker-1")
+        );
+        // The operator may move it anywhere; it stays alice's.
+        st.catalog().mark_pod_crashed("herdr-worker-1").unwrap();
+        assert_eq!(
+            send(&app, claim("secret", r#"{"pod_name":"herdr-worker-2"}"#))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let r = st.catalog().get(ID).unwrap().unwrap();
+        assert_eq!(
+            (r.pod_name.as_str(), r.owner_slug.as_deref()),
+            ("herdr-worker-2", Some("alice"))
         );
     }
 

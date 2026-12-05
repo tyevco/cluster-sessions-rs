@@ -13,7 +13,7 @@
 //! The sweeper also marks active sessions idle once they have had no writes
 //! for `idle_after`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,9 +54,13 @@ impl Liveness {
     }
 }
 
-/// The worker pods that exist now, as the pod watcher sees them. A pod
-/// token is accepted only for one of these, when `enforced` (with
-/// Kubernetes); until the first list arrives, no pod is.
+/// The label naming the teammate a worker pod belongs to (its owner slug).
+/// A pod without it (or with it empty) has no owner.
+pub const OWNER_SLUG_LABEL: &str = "herdr.dev/owner-slug";
+
+/// The worker pods that exist now, as the pod watcher sees them, each with
+/// its owner slug. A pod token is accepted only for one of these, when
+/// `enforced` (with Kubernetes); until the first list arrives, no pod is.
 #[derive(Default)]
 pub struct WorkerPods {
     pub enforced: bool,
@@ -67,10 +71,11 @@ pub struct WorkerPods {
 struct PodSet {
     /// The first full list has arrived.
     ready: bool,
-    pods: HashSet<String>,
+    /// Pod name → owner slug.
+    pods: HashMap<String, Option<String>>,
     /// Pods of the relist in progress.
     #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
-    relist: HashSet<String>,
+    relist: HashMap<String, Option<String>>,
 }
 
 /// Whether a pod may be served.
@@ -95,11 +100,26 @@ impl WorkerPods {
             return PodCheck::Known;
         }
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match (s.ready, s.pods.contains(pod)) {
+        match (s.ready, s.pods.contains_key(pod)) {
             (_, true) => PodCheck::Known,
             (false, false) => PodCheck::NotReady,
             (true, false) => PodCheck::Unknown,
         }
+    }
+
+    /// The owner slug of a pod (its `herdr.dev/owner-slug` label), as last
+    /// seen by the watcher. `None` for an unowned or unknown pod, and always
+    /// without Kubernetes unless set with [`WorkerPods::set_owner`].
+    pub fn owner_slug(&self, pod: &str) -> Option<String> {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.pods.get(pod).cloned().flatten()
+    }
+
+    /// Records a pod and its owner slug by hand (tests and `--no-k8s`
+    /// setups; the watcher does this with Kubernetes).
+    pub fn set_owner(&self, pod: &str, owner_slug: Option<&str>) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.pods.insert(pod.to_owned(), owner_slug.map(str::to_owned));
     }
 
     /// Follows a watch event. A terminating pod stays known until it is
@@ -108,13 +128,15 @@ impl WorkerPods {
     pub fn observe(&self, ev: &kube::runtime::watcher::Event<k8s_openapi::api::core::v1::Pod>) {
         use kube::runtime::watcher::Event;
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let name = |p: &k8s_openapi::api::core::v1::Pod| p.metadata.name.clone();
+        let entry = |p: &k8s_openapi::api::core::v1::Pod| {
+            p.metadata.name.clone().map(|n| (n, pod_owner_slug(p)))
+        };
         match ev {
-            Event::Apply(p) => s.pods.extend(name(p)),
-            Event::InitApply(p) => s.relist.extend(name(p)),
+            Event::Apply(p) => s.pods.extend(entry(p)),
+            Event::InitApply(p) => s.relist.extend(entry(p)),
             Event::Delete(p) => {
-                if let Some(n) = name(p) {
-                    s.pods.remove(&n);
+                if let Some(n) = p.metadata.name.as_ref() {
+                    s.pods.remove(n);
                 }
             }
             Event::Init => s.relist.clear(),
@@ -124,6 +146,17 @@ impl WorkerPods {
             }
         }
     }
+}
+
+/// A pod's owner slug: its non-empty `herdr.dev/owner-slug` label.
+#[cfg(feature = "k8s")]
+pub fn pod_owner_slug(pod: &k8s_openapi::api::core::v1::Pod) -> Option<String> {
+    pod.metadata
+        .labels
+        .as_ref()?
+        .get(OWNER_SLUG_LABEL)
+        .filter(|s| !s.is_empty())
+        .cloned()
 }
 
 /// The pods among `live` silent for longer than `timeout`.
@@ -390,6 +423,34 @@ mod tests {
             w.observe(&Event::InitDone);
             assert_eq!(w.check("w-0"), PodCheck::Unknown);
             assert_eq!(WorkerPods::default().check("any"), PodCheck::Known);
+        }
+
+        #[test]
+        fn worker_pods_carry_their_owner_slug() {
+            let labelled = |name: &str, slug: &str| {
+                let mut p = pod(name, "Running", 0);
+                p.metadata.labels = Some(
+                    [(OWNER_SLUG_LABEL.to_string(), slug.to_string())]
+                        .into_iter()
+                        .collect(),
+                );
+                p
+            };
+            let w = WorkerPods::enforced();
+            w.observe(&Event::Init);
+            w.observe(&Event::InitApply(labelled("w-a", "alice")));
+            w.observe(&Event::InitApply(pod("w-0", "Running", 0)));
+            w.observe(&Event::InitApply(labelled("w-e", "")));
+            w.observe(&Event::InitDone);
+            assert_eq!(w.owner_slug("w-a").as_deref(), Some("alice"));
+            assert_eq!(w.owner_slug("w-0"), None);
+            assert_eq!(w.owner_slug("w-e"), None);
+            assert_eq!(w.owner_slug("nope"), None);
+            // A relabel is followed; a deleted pod has no owner.
+            w.observe(&Event::Apply(labelled("w-0", "bob")));
+            assert_eq!(w.owner_slug("w-0").as_deref(), Some("bob"));
+            w.observe(&Event::Delete(labelled("w-a", "alice")));
+            assert_eq!(w.owner_slug("w-a"), None);
         }
 
         #[test]

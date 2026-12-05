@@ -79,6 +79,11 @@ pub struct SessionRecord {
     pub has_dirty_patch: bool,
     pub created_at: DateTime<Utc>,
     pub last_active_at: DateTime<Utc>,
+    /// The owner slug (teammate) of the pod that created the session;
+    /// `None` for an unowned pod. Only pods of the same owner may read or
+    /// restore it once it is crashed or archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_slug: Option<String>,
 }
 
 /// Build and dependency folders a checkpoint never archives, whatever
