@@ -10,6 +10,7 @@ pub mod api;
 pub mod model;
 pub mod paths;
 pub mod transcript;
+pub mod validate;
 
 pub use api::*;
 pub use model::*;

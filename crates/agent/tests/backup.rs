@@ -333,6 +333,22 @@ async fn the_server_rejects_bad_checkpoints() {
         400
     );
     assert_eq!(post(Form::new()).await, 400);
+    // Fields a restore would hand to git as options, or another transport.
+    for (field, value) in [
+        ("head_commit", "--upload-pack=touch /tmp/pwned"),
+        ("branch", "--orphan"),
+        ("repo_remote", "ext::sh -c touch% /tmp/pwned"),
+        ("repo_remote", "/srv/local/repo.git"),
+        ("repo_root", "/w/../etc"),
+    ] {
+        let mut m: serde_json::Value = serde_json::from_str(&meta(ID, 0)).unwrap();
+        m[field] = value.into();
+        assert_eq!(
+            post(Form::new().text("meta", m.to_string())).await,
+            400,
+            "{field} = {value}"
+        );
+    }
     // A good one.
     let n = z.len() as u64;
     assert_eq!(
