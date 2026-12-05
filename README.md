@@ -156,6 +156,29 @@ Both go through the `object_store` crate, so there is one code path.
 | `GET /v1/sessions/{id}` | details, checkpoint history, transcript tail |
 | `POST /v1/sessions/{id}/restore` | hydrate a target pod; returns the resume command |
 
+## Authentication
+
+Every `/v1` call carries a bearer token, one of two kinds:
+
+| caller | token | may |
+|---|---|---|
+| a worker pod | its own projected ServiceAccount token, audience `cluster-sessions`, at `/var/run/secrets/herdr/cluster-sessions/token` (`CLUSTER_SESSIONS_TOKEN_FILE`; re-read on every request, the kubelet rotates it) | act as that pod only |
+| the operator | the shared `CLUSTER_SESSIONS_TOKEN` (humans, scripts, via `kubectl port-forward` or `exec` into the control pod) | everything |
+
+The server checks a pod token with a `TokenReview`: authenticated, for
+audience `cluster-sessions`, as `system:serviceaccount:herdr:herdr-worker`
+(`--worker-service-account` / `WORKER_SERVICE_ACCOUNT`), and the pod name in
+`user.extra["authentication.kubernetes.io/pod-name"]` must be a worker pod
+the pod watcher lists (until its first list: `503`). Verdicts are cached for
+60 s by the token's SHA-256. That pod name is the caller: a heartbeat,
+handshake or `x-csess-pod` header naming another pod gets `403`.
+
+`--auth k8s|shared` (`AUTH_MODE`) picks the mode: `k8s` by default, `shared`
+with `--no-k8s` (every caller is then the operator; tests and local runs).
+The server's ServiceAccount needs `create` on
+`authentication.k8s.io/tokenreviews` (ClusterRole `herdr-tokenreview`).
+The shared token is never put in worker pods.
+
 ## CLI (inside a worker pod)
 
 ```sh

@@ -22,7 +22,39 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.data_dir)?;
     let catalog = Catalog::open(&config.data_dir.join("catalog.sqlite3"))?;
     let store = blob_store::open(&config)?;
-    let state = Arc::new(AppState::new(config.token.clone(), catalog, store));
+    #[cfg_attr(not(feature = "k8s"), allow(unused_mut))]
+    let mut state = AppState::new(config.token.clone(), catalog, store);
+    match config.auth_mode() {
+        cluster_sessions_server::config::AuthMode::Shared => {
+            tracing::info!("auth: shared token only (every caller is the operator)");
+        }
+        #[cfg(feature = "k8s")]
+        cluster_sessions_server::config::AuthMode::K8s => {
+            use cluster_sessions_server::auth::{AUDIENCE, CachedVerifier, TokenReviewVerifier};
+            anyhow::ensure!(
+                !config.no_k8s,
+                "--auth k8s needs the pod watcher; drop --no-k8s or use --auth shared"
+            );
+            let client = kube::Client::try_default().await?;
+            state.verifier = Some(Arc::new(CachedVerifier::new(
+                TokenReviewVerifier {
+                    client,
+                    audience: AUDIENCE.into(),
+                    service_account: config.worker_service_account.clone(),
+                },
+                Duration::from_secs(60),
+                4096,
+            )));
+            // Tokens of pods the watcher doesn't list are refused.
+            state.worker_pods = watcher::WorkerPods::enforced();
+            tracing::info!(sa = %config.worker_service_account, "auth: pod tokens via TokenReview");
+        }
+        #[cfg(not(feature = "k8s"))]
+        cluster_sessions_server::config::AuthMode::K8s => {
+            anyhow::bail!("built without Kubernetes support: use --auth shared");
+        }
+    }
+    let state = Arc::new(state);
 
     tokio::spawn(cluster_sessions_server::retention::run(
         state.clone(),

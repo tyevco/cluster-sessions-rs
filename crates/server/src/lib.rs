@@ -4,6 +4,7 @@
 //! upload, git checkpoints, session queries, and crash detection (heartbeats
 //! plus a pod watcher). Next: compaction and restore orchestration.
 
+pub mod auth;
 pub mod blob_store;
 pub mod catalog;
 pub mod compaction;
