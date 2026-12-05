@@ -534,6 +534,7 @@ dependencies = [
  "clap",
  "cluster-sessions-proto",
  "cluster-sessions-server",
+ "futures",
  "hex",
  "notify",
  "object_store",

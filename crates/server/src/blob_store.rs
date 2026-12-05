@@ -67,6 +67,13 @@ pub fn file_chunk_key(session_id: &str, path: &str, generation: u64, offset_star
     format!("{session_id}/files/{h}/gen-{generation}/chunk-{offset_start:020}.zst")
 }
 
+/// A folder file's generation merged into one object.
+pub fn compacted_file_key(session_id: &str, path: &str, generation: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let h = hex::encode(&Sha256::digest(path.as_bytes())[..12]);
+    format!("{session_id}/files/{h}/gen-{generation}/compacted.zst")
+}
+
 pub fn compacted_key(session_id: &str, generation: u64) -> String {
     format!(
         "{}/transcript.jsonl.zst",
