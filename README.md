@@ -72,6 +72,12 @@ herdr-cluster can re-run a command on another pod (`cluster.resume` with
   with `--no-k8s`. A crashed session turns `Active` again when its transcript
   grows.
 - Idle sessions (>10 min) are compacted into one `transcript.jsonl.zst`.
+- Times are the server's: `last_active_at` is when a chunk arrived (not the
+  transcript's own timestamps), and a checkpoint is stamped on arrival,
+  at least 1 ms after the session's previous one; an existing checkpoint is
+  never replaced.
+- A stream starts at generation 0 and a new generation is exactly the
+  current one plus one; anything else is told where to resume.
 
 **Restore** (`hydrator.rs`, `csess restore`)
 
@@ -81,6 +87,9 @@ transcript and the newest checkpoint from the server. From anywhere:
 ```sh
 hc run --on k3s --label herdr-cluster/on=<pod> csess restore <id> --launch
 ```
+
+`<id>` may be a prefix; the server searches every session the caller may
+see, and a prefix matching more than one is refused with the candidates.
 
 1. **Guard and claim:** refuses a session still active or idle on another
    pod (two copies would diverge). Otherwise the restoring pod claims it
@@ -139,6 +148,22 @@ object per stream (the transcript, each folder file). Hourly, retention:
 | (always) | | chunks of superseded generations are dropped |
 | `CSESS_ARCHIVE_AFTER_DAYS` | 30 | idle/crashed sessions become `archived` (still restorable); 0 never |
 | `CSESS_DELETE_ARCHIVED_AFTER_DAYS` | 0 (never) | archived sessions deleted with all their backups |
+
+## Limits
+
+| Setting | Default | |
+|---|---|---|
+| `CSESS_MAX_SESSIONS_PER_POD` | 500 | non-archived sessions a pod may own; a new one past it: `429` |
+| `CSESS_MAX_GENERATION_BYTES` | 1 GiB | a transcript or folder-file generation; a chunk past it: `413` |
+| `CSESS_MAX_FILES_PER_SESSION` | 10,000 | folder files per session; a new one past it: `429` |
+| `CSESS_MAX_CONCURRENT_REQUESTS` | 64 | requests served at once; more wait up to 30 s, then `503` |
+| (fixed) | 4 | checkpoint uploads buffered at once |
+
+Transcript and folder-file downloads stream chunk by chunk, and compaction
+decompresses each chunk straight into the merged object, so neither holds a
+whole stream uncompressed. Still buffered: a checkpoint upload's parts (up to
+~86 MB each, hence the 4 slots), a chunk upload (16 MB), the merged object
+before it is stored, and the blob a detail view's tail is read from.
 
 ## Storage
 
