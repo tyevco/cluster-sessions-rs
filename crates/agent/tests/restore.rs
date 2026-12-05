@@ -8,6 +8,7 @@ use std::sync::Arc;
 use cluster_sessions_server::catalog::Catalog;
 use cluster_sessions_server::server::{AppState, router};
 use csess_agent::cli::{ClientArgs, restore_into};
+use csess_agent::hydrator::RestoreOptions;
 use csess_agent::tailer::{Tailer, TailerConfig};
 use object_store::memory::InMemory;
 
@@ -15,11 +16,14 @@ const ID: &str = "0d5c3f1e-7a7b-4c43-9a51-2b8f3c6d9e10";
 const TOKEN: &str = "test-token";
 
 async fn start_server() -> (String, Arc<AppState>) {
-    let state = Arc::new(AppState::new(
+    let mut state = AppState::new(
         TOKEN.into(),
         Catalog::open_in_memory().unwrap(),
         Arc::new(InMemory::new()),
-    ));
+    );
+    // The test remotes are bare repos on disk.
+    state.allow_local_remotes = true;
+    let state = Arc::new(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(state.clone());
@@ -54,6 +58,8 @@ struct World {
     server: String,
     state: Arc<AppState>,
     _tmp: tempfile::TempDir,
+    /// Everything lives below it: the allowed restore root.
+    base: PathBuf,
     /// The session's working tree (its cwd).
     work: PathBuf,
     /// Claude config dirs of the old and the new pod.
@@ -67,7 +73,9 @@ struct World {
 /// untracked file. Optionally an unpushed commit first.
 async fn world(unpushed_commit: bool) -> World {
     let (server, state) = start_server().await;
-    let tmp = tempfile::tempdir().unwrap();
+    // Not tempdir(): its `.tmpXXXX` name is a dot-folder, which a restore
+    // refuses to rebuild a working tree in.
+    let tmp = tempfile::Builder::new().prefix("csess").tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let remote = base.join("remote.git");
     std::fs::create_dir_all(&remote).unwrap();
@@ -125,6 +133,7 @@ async fn world(unpushed_commit: bool) -> World {
         server,
         state,
         new_cfg: base.join("new-pod/.claude"),
+        base: base.clone(),
         _tmp: tmp,
         work,
         old_cfg,
@@ -138,6 +147,15 @@ fn client(w: &World) -> ClientArgs {
         server: w.server.clone(),
         token: Some(TOKEN.into()),
         pod_name: Some("w1".into()),
+    }
+}
+
+fn opts(w: &World, no_git_patch: bool) -> RestoreOptions {
+    RestoreOptions {
+        no_git_patch,
+        roots: vec![w.base.clone()],
+        home: None,
+        allow_local_remotes: true,
     }
 }
 
@@ -168,9 +186,16 @@ async fn rebuilds_the_tree_and_transcript_on_a_new_pod() {
     // The new pod has neither the repo nor the transcript.
     std::fs::remove_dir_all(&w.work).unwrap();
 
-    let (id, report) = restore_into(&client(&w), &ID[..8], "w1", w.new_cfg.clone(), false, false)
-        .await
-        .unwrap();
+    let (id, report) = restore_into(
+        &client(&w),
+        &ID[..8],
+        "w1",
+        w.new_cfg.clone(),
+        opts(&w, false),
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(id, ID);
     assert_eq!(report.recovery, None, "{:#?}", report.steps);
 
@@ -216,9 +241,16 @@ async fn never_touches_a_dirty_repo_already_there() {
     // Someone else's work in progress at the same path.
     std::fs::write(w.work.join("lib.rs"), "fn mine() {}\n").unwrap();
 
-    let (_, report) = restore_into(&client(&w), ID, "w1", w.new_cfg.clone(), false, false)
-        .await
-        .unwrap();
+    let (_, report) = restore_into(
+        &client(&w),
+        ID,
+        "w1",
+        w.new_cfg.clone(),
+        opts(&w, false),
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         std::fs::read_to_string(w.work.join("lib.rs")).unwrap(),
         "fn mine() {}\n"
@@ -247,9 +279,16 @@ async fn unpushed_commits_come_back_from_the_checkpoint() {
     crash_old_pod(&w);
     std::fs::remove_dir_all(&w.work).unwrap();
 
-    let (_, report) = restore_into(&client(&w), ID, "w1", w.new_cfg.clone(), false, false)
-        .await
-        .unwrap();
+    let (_, report) = restore_into(
+        &client(&w),
+        ID,
+        "w1",
+        w.new_cfg.clone(),
+        opts(&w, false),
+        false,
+    )
+    .await
+    .unwrap();
     assert!(
         report
             .steps
@@ -308,9 +347,16 @@ async fn a_repo_without_a_remote_is_rebuilt_from_its_commits() {
     crash_old_pod(&w);
     std::fs::remove_dir_all(&lonely).unwrap();
 
-    let (_, report) = restore_into(&client(&w), id, "w1", w.new_cfg.clone(), false, false)
-        .await
-        .unwrap();
+    let (_, report) = restore_into(
+        &client(&w),
+        id,
+        "w1",
+        w.new_cfg.clone(),
+        opts(&w, false),
+        false,
+    )
+    .await
+    .unwrap();
     assert!(
         report
             .steps
@@ -333,15 +379,29 @@ async fn a_repo_without_a_remote_is_rebuilt_from_its_commits() {
 async fn refuses_a_session_still_live_elsewhere_unless_forced() {
     let w = world(false).await;
     std::fs::remove_dir_all(&w.work).unwrap();
-    let err = restore_into(&client(&w), ID, "w1", w.new_cfg.clone(), false, false)
-        .await
-        .unwrap_err();
+    let err = restore_into(
+        &client(&w),
+        ID,
+        "w1",
+        w.new_cfg.clone(),
+        opts(&w, false),
+        false,
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("active on pod w0"), "{err}");
     assert!(!w.work.exists());
 
-    let (_, report) = restore_into(&client(&w), ID, "w1", w.new_cfg.clone(), true, true)
-        .await
-        .unwrap();
+    let (_, report) = restore_into(
+        &client(&w),
+        ID,
+        "w1",
+        w.new_cfg.clone(),
+        opts(&w, true),
+        true,
+    )
+    .await
+    .unwrap();
     // --no-git-patch: HEAD only.
     assert_eq!(git(&w.work, &["rev-parse", "HEAD"]), w.head);
     assert_eq!(
@@ -356,13 +416,27 @@ async fn restoring_twice_keeps_the_first_transcript() {
     let w = world(false).await;
     crash_old_pod(&w);
     std::fs::remove_dir_all(&w.work).unwrap();
-    restore_into(&client(&w), ID, "w1", w.new_cfg.clone(), false, false)
-        .await
-        .unwrap();
+    restore_into(
+        &client(&w),
+        ID,
+        "w1",
+        w.new_cfg.clone(),
+        opts(&w, false),
+        false,
+    )
+    .await
+    .unwrap();
     // Same bytes: left alone.
-    let (_, again) = restore_into(&client(&w), ID, "w1", w.new_cfg.clone(), false, false)
-        .await
-        .unwrap();
+    let (_, again) = restore_into(
+        &client(&w),
+        ID,
+        "w1",
+        w.new_cfg.clone(),
+        opts(&w, false),
+        false,
+    )
+    .await
+    .unwrap();
     assert!(
         again
             .steps

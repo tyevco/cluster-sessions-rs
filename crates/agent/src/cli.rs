@@ -8,7 +8,16 @@ use cluster_sessions_proto::api::repo_name;
 use cluster_sessions_proto::paths::is_uuid;
 use cluster_sessions_proto::{SessionDetail, SessionQuery, SessionRecord, SessionStatus};
 
+use cluster_sessions_proto::{
+    DEFAULT_MAX_BUNDLE_BYTES, DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES,
+};
+
 use crate::scan::scan_transcripts;
+
+/// Largest transcript a restore downloads.
+const MAX_RESTORE_TRANSCRIPT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Largest session-folder file a restore downloads.
+const MAX_RESTORE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 use crate::tailer::{Tailer, TailerConfig, modified_within};
 
 /// How to reach the server and who this pod is.
@@ -237,7 +246,7 @@ async fn restore(
         prefix,
         &here,
         crate::claude_config_dir()?,
-        no_git_patch,
+        crate::hydrator::RestoreOptions::from_env(no_git_patch),
         force,
     )
     .await?;
@@ -289,9 +298,10 @@ pub async fn restore_into(
     prefix: &str,
     here: &str,
     config_dir: std::path::PathBuf,
-    no_git_patch: bool,
+    opts: crate::hydrator::RestoreOptions,
     force: bool,
 ) -> anyhow::Result<(String, crate::hydrator::RestoreReport)> {
+    let no_git_patch = opts.no_git_patch;
     let api = Api::new(client)?;
     let id = api.resolve(prefix).await?;
     let d = api.detail(&id, 0).await?;
@@ -311,14 +321,20 @@ pub async fn restore_into(
     let checkpoint = d.checkpoints.first().cloned();
     let want = |n: u64| checkpoint.is_some() && n > 0 && !no_git_patch;
     let patch = if want(checkpoint.as_ref().map_or(0, |c| c.patch_bytes)) {
-        api.bytes(&format!("/sessions/{id}/checkpoint/patch"))
-            .await?
+        api.bytes(
+            &format!("/sessions/{id}/checkpoint/patch"),
+            DEFAULT_MAX_PATCH_BYTES,
+        )
+        .await?
     } else {
         None
     };
     let untracked = if want(checkpoint.as_ref().map_or(0, |c| c.untracked_bytes)) {
-        api.bytes(&format!("/sessions/{id}/checkpoint/untracked"))
-            .await?
+        api.bytes(
+            &format!("/sessions/{id}/checkpoint/untracked"),
+            DEFAULT_MAX_UNTRACKED_BYTES,
+        )
+        .await?
     } else {
         None
     };
@@ -326,13 +342,19 @@ pub async fn restore_into(
     // with --no-git-patch.
     let bundle = match &checkpoint {
         Some(c) if c.bundle_bytes > 0 => {
-            api.bytes(&format!("/sessions/{id}/checkpoint/bundle"))
-                .await?
+            api.bytes(
+                &format!("/sessions/{id}/checkpoint/bundle"),
+                DEFAULT_MAX_BUNDLE_BYTES,
+            )
+            .await?
         }
         _ => None,
     };
     let transcript = api
-        .bytes(&format!("/sessions/{id}/transcript"))
+        .bytes(
+            &format!("/sessions/{id}/transcript"),
+            MAX_RESTORE_TRANSCRIPT_BYTES,
+        )
         .await?
         .ok_or_else(|| anyhow::anyhow!("the server has no transcript for {id}"))?;
 
@@ -343,12 +365,13 @@ pub async fn restore_into(
         patch,
         untracked,
         bundle,
+        pinned_remote: d.pinned_remote.clone(),
     };
-    let opts = crate::hydrator::RestoreOptions { no_git_patch };
     let cwd = r.cwd.clone();
     let dir = config_dir.clone();
     let mut report =
-        tokio::task::spawn_blocking(move || crate::hydrator::hydrate(&dir, &input, opts)).await??;
+        tokio::task::spawn_blocking(move || crate::hydrator::hydrate(&dir, &input, &opts))
+            .await??;
 
     // The session's folder (subagent transcripts, tool output), file by file.
     let files: Vec<cluster_sessions_proto::SessionFile> = api
@@ -358,10 +381,10 @@ pub async fn restore_into(
     let (mut written, mut kept) = (0, 0);
     for f in &files {
         let Some(data) = api
-            .bytes(&format!(
-                "/sessions/{id}/file?path={}",
-                query_escape(&f.path)
-            ))
+            .bytes(
+                &format!("/sessions/{id}/file?path={}", query_escape(&f.path)),
+                MAX_RESTORE_FILE_BYTES,
+            )
             .await?
         else {
             continue;
@@ -450,8 +473,8 @@ impl Api {
         Ok(resp.json().await?)
     }
 
-    /// A raw download; `None` on 404.
-    async fn bytes(&self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    /// A raw download of at most `cap` bytes; `None` on 404.
+    async fn bytes(&self, path: &str, cap: u64) -> anyhow::Result<Option<Vec<u8>>> {
         let mut req = self
             .http
             .get(format!("{}/v1{path}", self.base))
@@ -459,10 +482,20 @@ impl Api {
         if let Some(t) = &self.token {
             req = req.bearer_auth(t);
         }
-        let resp = req.send().await?;
+        let mut resp = req.send().await?;
         match resp.status() {
             reqwest::StatusCode::NOT_FOUND => Ok(None),
-            s if s.is_success() => Ok(Some(resp.bytes().await?.to_vec())),
+            s if s.is_success() => {
+                let mut out = Vec::new();
+                while let Some(piece) = resp.chunk().await? {
+                    anyhow::ensure!(
+                        out.len() as u64 + piece.len() as u64 <= cap,
+                        "{path} is larger than {cap} bytes; refusing it"
+                    );
+                    out.extend_from_slice(&piece);
+                }
+                Ok(Some(out))
+            }
             s => anyhow::bail!("{s}: {}", resp.text().await.unwrap_or_default()),
         }
     }
@@ -835,6 +868,7 @@ mod tests {
             checkpoints: vec![cp],
             pod_history: vec!["herdr-worker-1".into(), "herdr-worker-0".into()],
             tail: vec![r#"{"type":"user","message":{"content":"fix it"}}"#.into()],
+            pinned_remote: None,
         };
         let out = format_detail(&d, now);
         assert!(out.contains("status      crashed (active 5m ago)"), "{out}");
