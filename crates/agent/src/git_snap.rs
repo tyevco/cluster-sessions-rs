@@ -61,21 +61,7 @@ pub fn take(session_id: &str, cwd: &Path, limits: Limits) -> anyhow::Result<Opti
 
     let mut truncated = false;
 
-    // Without a commit there is nothing to diff against but the index.
-    let mut diff_args: Vec<String> = vec!["diff".into(), "--binary".into()];
-    diff_args.push(if head.is_some() {
-        "HEAD".into()
-    } else {
-        "--cached".into()
-    });
-    diff_args.push("--".into());
-    diff_args.push(".".into());
-    diff_args.extend(
-        ALWAYS_EXCLUDED_DIRS
-            .iter()
-            .map(|d| format!(":(exclude,glob)**/{d}/**")),
-    );
-    let patch = match git_capped(&root, &diff_args, limits.max_patch * RAW_FACTOR)? {
+    let patch = match uncommitted_diff(&root, head.is_some(), limits.max_patch * RAW_FACTOR)? {
         None => {
             truncated = true;
             None
@@ -120,6 +106,26 @@ pub fn take(session_id: &str, cwd: &Path, limits: Limits) -> anyhow::Result<Opti
         patch,
         untracked,
     }))
+}
+
+/// The uncommitted changes exactly as a checkpoint records them (before
+/// compression); `None` when longer than `max`. Without a commit there is
+/// nothing to diff against but the index.
+pub fn uncommitted_diff(root: &Path, has_head: bool, max: u64) -> anyhow::Result<Option<Vec<u8>>> {
+    let mut args: Vec<String> = vec!["diff".into(), "--binary".into()];
+    args.push(if has_head {
+        "HEAD".into()
+    } else {
+        "--cached".into()
+    });
+    args.push("--".into());
+    args.push(".".into());
+    args.extend(
+        ALWAYS_EXCLUDED_DIRS
+            .iter()
+            .map(|d| format!(":(exclude,glob)**/{d}/**")),
+    );
+    git_capped(root, &args, max)
 }
 
 fn git(dir: &Path) -> Command {

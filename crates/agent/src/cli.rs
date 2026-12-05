@@ -79,15 +79,22 @@ pub enum Command {
         /// last hour.
         session_id: Option<String>,
     },
-    /// Restore a session onto a pod, and optionally start it.
+    /// Rebuild a session on this pod (working tree + transcript), and
+    /// optionally start it. To restore onto another pod, run it there:
+    /// `hc run --on k3s --label herdr-cluster/on=<pod> csess restore <id>`.
     Restore {
+        /// A session id, or a unique prefix of one.
         session_id: String,
+        /// Refuse unless this is the pod's name (a guard for scripts).
         #[arg(long)]
         target_pod: Option<String>,
         /// Restore the transcript and HEAD only, not uncommitted work.
         #[arg(long)]
         no_git_patch: bool,
-        /// Start `claude --resume` on the target through herdr-cluster.
+        /// Restore even though the session still looks live on another pod.
+        #[arg(long)]
+        force: bool,
+        /// Then start `claude --resume` in a new terminal on this pod (`hc run`).
         #[arg(long)]
         launch: bool,
     },
@@ -139,7 +146,23 @@ pub async fn run(cmd: Command, client: &ClientArgs) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Snapshot { session_id } => snapshot(client, session_id.as_deref()).await,
-        Command::Restore { .. } => anyhow::bail!("csess restore: not implemented yet"),
+        Command::Restore {
+            session_id,
+            target_pod,
+            no_git_patch,
+            force,
+            launch,
+        } => {
+            restore(
+                client,
+                &session_id,
+                target_pod.as_deref(),
+                no_git_patch,
+                force,
+                launch,
+            )
+            .await
+        }
     }
 }
 
@@ -193,6 +216,141 @@ async fn snapshot(client: &ClientArgs, prefix: Option<&str>) -> anyhow::Result<(
     Ok(())
 }
 
+/// `csess restore`: runs on the pod the session should come back on.
+async fn restore(
+    client: &ClientArgs,
+    prefix: &str,
+    target_pod: Option<&str>,
+    no_git_patch: bool,
+    force: bool,
+    launch: bool,
+) -> anyhow::Result<()> {
+    let here = client.pod_name().unwrap_or_default();
+    if let Some(t) = target_pod {
+        anyhow::ensure!(
+            t == here,
+            "this is pod {here:?}, not {t:?}. Run it there:\n  hc run --on k3s --label herdr-cluster/on={t} csess restore {prefix}"
+        );
+    }
+    let (id, report) = restore_into(
+        client,
+        prefix,
+        &here,
+        crate::claude_config_dir()?,
+        no_git_patch,
+        force,
+    )
+    .await?;
+    println!(
+        "restored {} on {}",
+        short(&id),
+        if here.is_empty() {
+            "this machine"
+        } else {
+            &here
+        }
+    );
+    for s in &report.steps {
+        println!("  {s}");
+    }
+    let resume = format!(
+        "cd {} && claude --resume {id}",
+        shell_quote(&report.cwd.to_string_lossy())
+    );
+    if launch {
+        let out = std::process::Command::new("hc")
+            .args([
+                "run",
+                "--bg",
+                "--name",
+                &format!("resume-{}", short(&id)),
+                "--cwd",
+            ])
+            .arg(&report.cwd)
+            .args(["claude", "--resume", &id])
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "hc run failed: {}\nstart it yourself: {resume}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        println!("started: {}", String::from_utf8_lossy(&out.stdout).trim());
+    } else {
+        println!("resume it with:\n  {resume}");
+    }
+    Ok(())
+}
+
+/// Fetches a session from the server and rebuilds it under `config_dir`
+/// (Claude Code's config dir) and at its original working directory.
+/// `here` is this pod's name, for the "still live elsewhere" guard.
+pub async fn restore_into(
+    client: &ClientArgs,
+    prefix: &str,
+    here: &str,
+    config_dir: std::path::PathBuf,
+    no_git_patch: bool,
+    force: bool,
+) -> anyhow::Result<(String, crate::hydrator::RestoreReport)> {
+    let api = Api::new(client)?;
+    let id = api.resolve(prefix).await?;
+    let d = api.detail(&id, 0).await?;
+    let r = &d.record;
+    let live = matches!(r.status, SessionStatus::Active | SessionStatus::Idle);
+    if live && r.pod_name != here && !force {
+        anyhow::bail!(
+            "{} is {} on pod {} (last write {} ago). Two copies of one session would diverge; \
+             restore it once that pod is gone, or pass --force",
+            short(&id),
+            r.status.as_str(),
+            r.pod_name,
+            age(Utc::now(), r.last_active_at)
+        );
+    }
+
+    let checkpoint = d.checkpoints.first().cloned();
+    let want = |n: u64| checkpoint.is_some() && n > 0 && !no_git_patch;
+    let patch = if want(checkpoint.as_ref().map_or(0, |c| c.patch_bytes)) {
+        api.bytes(&format!("/sessions/{id}/checkpoint/patch"))
+            .await?
+    } else {
+        None
+    };
+    let untracked = if want(checkpoint.as_ref().map_or(0, |c| c.untracked_bytes)) {
+        api.bytes(&format!("/sessions/{id}/checkpoint/untracked"))
+            .await?
+    } else {
+        None
+    };
+    let transcript = api
+        .bytes(&format!("/sessions/{id}/transcript"))
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the server has no transcript for {id}"))?;
+
+    let input = crate::hydrator::RestoreInput {
+        record: r.clone(),
+        checkpoint,
+        transcript,
+        patch,
+        untracked,
+    };
+    let opts = crate::hydrator::RestoreOptions { no_git_patch };
+    let report =
+        tokio::task::spawn_blocking(move || crate::hydrator::hydrate(&config_dir, &input, opts))
+            .await??;
+    Ok((id, report))
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+    {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 /// A small client for the server's query endpoints.
 struct Api {
     http: reqwest::Client,
@@ -232,6 +390,23 @@ impl Api {
             anyhow::bail!("{status}: {}", resp.text().await.unwrap_or_default());
         }
         Ok(resp.json().await?)
+    }
+
+    /// A raw download; `None` on 404.
+    async fn bytes(&self, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let mut req = self
+            .http
+            .get(format!("{}/v1{path}", self.base))
+            .timeout(Duration::from_secs(300));
+        if let Some(t) = &self.token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await?;
+        match resp.status() {
+            reqwest::StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => Ok(Some(resp.bytes().await?.to_vec())),
+            s => anyhow::bail!("{s}: {}", resp.text().await.unwrap_or_default()),
+        }
     }
 
     async fn list(&self, q: &SessionQuery) -> anyhow::Result<Vec<SessionRecord>> {

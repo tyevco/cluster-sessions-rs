@@ -8,7 +8,9 @@
 //! | `POST /v1/sessions/{id}/checkpoint` | multipart: [`GitCheckpoint`] + blobs → `204` |
 //! | `GET /v1/sessions` | [`SessionQuery`] → `Vec<SessionRecord>` |
 //! | `GET /v1/sessions/{id}` | → [`SessionDetail`] |
-//! | `POST /v1/sessions/{id}/restore` | [`RestoreRequest`] → [`RestoreResponse`] |
+//! | `GET /v1/sessions/{id}/transcript` | → the current generation, JSON Lines |
+//! | `GET /v1/sessions/{id}/checkpoint/{patch,untracked}` | → the newest checkpoint's blob (zstd) |
+//! | `POST /v1/sessions/{id}/restore` | not served: `csess restore` runs on the target pod |
 //!
 //! Every call carries `Authorization: Bearer <token>`.
 //!

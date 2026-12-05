@@ -8,9 +8,9 @@ It is the third piece next to [`herdr-cluster`](https://github.com/tyevco/herdr-
 (one herdr-core over many pods) and
 [`cluster-swap-rs`](https://github.com/tyevco/cluster-swap-rs) (shared Claude accounts).
 
-> **Status:** backup, git checkpoints, crash detection (heartbeats plus a
-> pod watcher) and the `csess ls`, `inspect` and `snapshot` commands work end
-> to end. Not yet built: restore.
+> **Status:** backup, git checkpoints, crash detection and restore work end
+> to end, with the `csess ls`, `inspect`, `snapshot` and `restore` commands.
+> Not yet built: chunk compaction, and backing up a session's subagent folder.
 
 ## Why
 
@@ -73,18 +73,35 @@ herdr-cluster can re-run a command on another pod (`cluster.resume` with
   grows.
 - Idle sessions (>10 min) are compacted into one `transcript.jsonl.zst`.
 
-**Restore** (`hydrator.rs`)
+**Restore** (`hydrator.rs`, `csess restore`)
 
-1. Pick a target pod: `--target-pod`, else ask herdr-cluster for the best pod
-   with repo affinity.
-2. Make the workspace: clone `repo_remote` into the same `cwd` if missing,
-   check out `HEAD` (on `csess-restore/<id>` if detached), apply the patch with
-   `git apply --3way` and unpack untracked files. On a conflict, write
-   `<cwd>/.csess-recovery.patch` instead of failing.
-3. Write the transcript and its `<session-uuid>/` folder atomically (temp → fsync →
-   rename, dir mode 0700).
-4. With `--launch`, start `claude --resume <id>` through herdr-cluster on that
-   pod and return the terminal address.
+Restore runs on the pod the session should come back on; it pulls the
+transcript and the newest checkpoint from the server. From anywhere:
+
+```sh
+hc run --on k3s --label herdr-cluster/on=<pod> csess restore <id> --launch
+```
+
+1. **Guard:** refuses a session still active or idle on another pod (two
+   copies would diverge) unless `--force`.
+2. **Working tree** at the session's original path:
+   - no repo there: clone `origin`, then check out the checkpoint's branch at
+     its `HEAD`;
+   - a clean repo there: check out a new branch `csess-restore/<id>` at `HEAD`;
+   - a dirty repo there: left exactly as it is.
+3. **Uncommitted work:** the diff is applied with `git apply --3way`, and
+   untracked files are unpacked without overwriting anything. Whatever can't
+   be applied goes to `<repo>/.csess-recovery/<id>.patch`. `--no-git-patch`
+   skips this step.
+4. **Transcript:** written atomically to
+   `<config>/projects/<encoded-cwd>/<id>.jsonl`; an existing one is kept as
+   `.bak-<unix-time>`.
+5. With `--launch`: `hc run claude --resume <id>` in that `cwd`. Through the
+   in-pod `hc` shim, it stays on this pod.
+
+Limits: commits that were never pushed are not in checkpoints. The restore
+says so and saves the uncommitted diff aside. Restoring the same session
+twice is a no-op.
 
 ## Storage
 
