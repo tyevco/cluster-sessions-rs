@@ -24,6 +24,8 @@ pub struct RestoreInput {
     /// zstd blobs of the newest checkpoint.
     pub patch: Option<Vec<u8>>,
     pub untracked: Option<Vec<u8>>,
+    /// zstd git bundle of the commits no remote had.
+    pub bundle: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -113,6 +115,31 @@ fn workspace(
         }
         r.step(format!("using the existing repo at {}", root.display()));
         false
+    } else if let (None, Some(bundle)) = (&cp.repo_remote, &input.bundle) {
+        // No remote: the bundle holds the whole history.
+        let file = bundle_file(bundle)?;
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let cloned = git_ok(
+            root.parent().unwrap_or(Path::new("/")),
+            &[
+                "clone",
+                "-q",
+                &file.to_string_lossy(),
+                &root.to_string_lossy(),
+            ],
+        );
+        let _ = std::fs::remove_file(&file);
+        cloned?;
+        // The clone's origin is the temporary bundle file: drop it.
+        let _ = git(&root, &["remote", "remove", "origin"]);
+        r.step(format!(
+            "no remote: rebuilt the repo at {} from its {} saved commit(s)",
+            root.display(),
+            cp.unpushed_commits
+        ));
+        true
     } else {
         let Some(remote) = &cp.repo_remote else {
             std::fs::create_dir_all(&root)?;
@@ -158,10 +185,29 @@ fn workspace(
             let _ = git(&root, &["fetch", "-q", "origin"]);
             let _ = git(&root, &["fetch", "-q", "origin", head]);
         }
+        // Commits that were never pushed come from the checkpoint's bundle.
+        if !has_commit(&root, head) {
+            if let Some(bundle) = &input.bundle {
+                let file = bundle_file(bundle)?;
+                let fetched = git(&root, &["fetch", "-q", &file.to_string_lossy(), "HEAD"]);
+                let _ = std::fs::remove_file(&file);
+                if fetched.is_ok_and(|o| o.status.success()) && has_commit(&root, head) {
+                    r.step(format!(
+                        "restored {} unpushed commit(s) from the checkpoint",
+                        cp.unpushed_commits
+                    ));
+                }
+            }
+        }
         if !has_commit(&root, head) {
             r.step(format!(
-                "HEAD {} is not on the remote (unpushed commits are not in checkpoints); left the branch as it is",
-                abbrev(head)
+                "HEAD {} is in neither the remote nor the checkpoint{}; left the branch as it is",
+                abbrev(head),
+                if cp.unpushed_commits > 0 && input.bundle.is_none() {
+                    " (its unpushed commits were over the size cap)"
+                } else {
+                    ""
+                }
             ));
         } else if fresh {
             let branch = cp.branch.clone().unwrap_or(restore_branch.clone());
@@ -232,6 +278,19 @@ fn recover(
         untar_new_files(root, tar, r)?;
     }
     Ok(())
+}
+
+/// The bundle, unpacked to a temporary file for git to read.
+fn bundle_file(bundle: &[u8]) -> anyhow::Result<PathBuf> {
+    let path = std::env::temp_dir().join(format!(
+        "csess-restore-{}-{}.bundle",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::write(&path, zstd::decode_all(bundle)?)?;
+    Ok(path)
 }
 
 fn write_recovery(root: &Path, id: &str, ext: &str, data: &[u8]) -> anyhow::Result<PathBuf> {

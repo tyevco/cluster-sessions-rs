@@ -322,6 +322,15 @@ pub async fn restore_into(
     } else {
         None
     };
+    // Unpushed commits are HEAD itself, not uncommitted work: fetched even
+    // with --no-git-patch.
+    let bundle = match &checkpoint {
+        Some(c) if c.bundle_bytes > 0 => {
+            api.bytes(&format!("/sessions/{id}/checkpoint/bundle"))
+                .await?
+        }
+        _ => None,
+    };
     let transcript = api
         .bytes(&format!("/sessions/{id}/transcript"))
         .await?
@@ -333,6 +342,7 @@ pub async fn restore_into(
         transcript,
         patch,
         untracked,
+        bundle,
     };
     let opts = crate::hydrator::RestoreOptions { no_git_patch };
     let report =
@@ -768,6 +778,8 @@ mod tests {
             head_commit: r.head_commit.clone(),
             patch_bytes: 2048,
             untracked_bytes: 0,
+            unpushed_commits: 0,
+            bundle_bytes: 0,
             truncated: true,
         };
         let d = SessionDetail {
