@@ -482,3 +482,41 @@ async fn a_pod_restore_takes_the_session_over_but_never_from_a_live_pod() {
     let history = w.state.catalog.lock().unwrap().pod_history(ID).unwrap();
     assert_eq!(history, ["w0", "w1"]);
 }
+
+#[tokio::test]
+async fn an_ambiguous_prefix_lists_the_candidates_instead_of_guessing() {
+    let w = world(false).await;
+    crash_old_pod(&w);
+    // Another session sharing the first eight characters, newer.
+    let twin = "0d5c3f1e-0000-4000-8000-000000000000";
+    w.state
+        .catalog
+        .lock()
+        .unwrap()
+        .commit_chunk(&cluster_sessions_server::catalog::ChunkCommit {
+            session_id: twin,
+            pod_name: "w9",
+            node_name: None,
+            encoded_cwd: "-w",
+            generation: 0,
+            offset_start: 0,
+            offset_end: 1,
+            blob_key: "x",
+            meta: &Default::default(),
+            now: chrono::Utc::now(),
+        })
+        .unwrap();
+    let err = restore_into(
+        &client(&w),
+        &ID[..8],
+        "w1",
+        w.new_cfg.clone(),
+        opts(&w, false),
+        false,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("matches 2 sessions"), "{err}");
+    assert!(err.contains(ID) && err.contains(twin), "{err}");
+}

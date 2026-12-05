@@ -52,28 +52,35 @@ pub enum Placement {
     Conflict(BackupOffset),
 }
 
+/// Places a chunk. A stream starts at generation 0; a new generation must
+/// be exactly the current one plus one and start at 0. Anything else gets
+/// the position to resume from: a jump in generations is told to start the
+/// next one.
 pub fn place_chunk(
     current: Option<BackupOffset>,
     generation: u64,
     start: u64,
     end: u64,
 ) -> Placement {
-    let fresh = BackupOffset {
-        generation,
-        acked_offset: 0,
-    };
     let Some(cur) = current else {
-        return if start == 0 {
+        return if generation == 0 && start == 0 {
             Placement::Append
         } else {
-            Placement::Conflict(fresh)
+            Placement::Conflict(BackupOffset::default())
         };
     };
+    let next = cur.generation.checked_add(1);
     match generation.cmp(&cur.generation) {
         std::cmp::Ordering::Equal if start == cur.acked_offset => Placement::Append,
         std::cmp::Ordering::Equal if end <= cur.acked_offset => Placement::Duplicate(cur),
-        std::cmp::Ordering::Greater if start == 0 => Placement::Append,
-        std::cmp::Ordering::Greater => Placement::Conflict(fresh),
+        std::cmp::Ordering::Greater if Some(generation) == next && start == 0 => Placement::Append,
+        std::cmp::Ordering::Greater => match next {
+            Some(n) => Placement::Conflict(BackupOffset {
+                generation: n,
+                acked_offset: 0,
+            }),
+            None => Placement::Conflict(cur),
+        },
         _ => Placement::Conflict(cur),
     }
 }
@@ -301,7 +308,9 @@ impl Catalog {
         }
 
         let now = c.now.to_rfc3339();
-        let active = c.meta.last_timestamp.unwrap_or(c.now).to_rfc3339();
+        // The server's clock, not the transcript's: a client can't make a
+        // session look recent (or old) by what it writes.
+        let active = now.clone();
         let m = c.meta;
         tx.execute(
             "INSERT INTO sessions (session_id, pod_name, node_name, cwd, encoded_cwd, branch,
@@ -353,6 +362,24 @@ impl Catalog {
             generation: c.generation,
             acked_offset: c.offset_end,
         })
+    }
+
+    /// Sessions `pod` owns that are not archived: what the per-pod cap counts.
+    pub fn owned_count(&self, pod: &str) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE pod_name = ?1 AND status != 'archived'",
+            [pod],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// How many folder files a session has.
+    pub fn file_count(&self, session_id: &str) -> Result<u64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM session_files WHERE session_id = ?1",
+            [session_id],
+            |r| r.get(0),
+        )?)
     }
 
     /// The pod that owns a session.
@@ -448,6 +475,10 @@ impl Catalog {
         if let Some(p) = &q.pod {
             sql += &format!(" AND pod_name = {}", arg(p.clone()));
         }
+        if let Some(p) = &q.id_prefix {
+            // Hex and '-' only (checked by the API), so no LIKE wildcards.
+            sql += &format!(" AND session_id LIKE {}", arg(format!("{p}%")));
+        }
         if let Some(text) = &q.q {
             let n = arg(format!("%{}%", text.replace(['%', '_'], "")));
             sql += &format!(" AND (title LIKE {n} OR first_prompt LIKE {n} OR cwd LIKE {n})");
@@ -484,10 +515,19 @@ impl Catalog {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Records a checkpoint whose blobs are stored. The newest one also sets
-    /// the session's repo, branch, `HEAD` and dirty flag. `Ok(false)` when
-    /// the session is unknown (no transcript chunk has arrived yet).
-    pub fn add_checkpoint(&mut self, cp: &GitCheckpoint, blobs: &CheckpointBlobs) -> Result<bool> {
+    /// Records a checkpoint whose blobs are stored, stamped with the
+    /// server's time `now` (never the client's `taken_at`), at least a
+    /// millisecond after the session's newest, so arrival order is time
+    /// order and an existing checkpoint is never replaced. The newest one
+    /// also sets the session's repo, branch, `HEAD` and dirty flag. Returns
+    /// the stamp; `None` when the session is unknown (no transcript chunk
+    /// has arrived yet).
+    pub fn add_checkpoint(
+        &mut self,
+        cp: &GitCheckpoint,
+        blobs: &CheckpointBlobs,
+        now: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>> {
         let tx = self.conn.transaction()?;
         let known: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id = ?1)",
@@ -495,8 +535,25 @@ impl Catalog {
             |r| r.get(0),
         )?;
         if !known {
-            return Ok(false);
+            return Ok(None);
         }
+        let newest: Option<String> = tx.query_row(
+            "SELECT MAX(taken_at) FROM checkpoints WHERE session_id = ?1",
+            [&cp.session_id],
+            |r| r.get(0),
+        )?;
+        let after = newest
+            .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+            .map(|t| t.with_timezone(&Utc) + chrono::Duration::milliseconds(1));
+        let stamped = match after {
+            Some(a) if a > now => a,
+            _ => now,
+        };
+        let stamped =
+            DateTime::from_timestamp_millis(stamped.timestamp_millis()).unwrap_or(stamped);
+        let mut cp = cp.clone();
+        cp.taken_at = stamped;
+        let cp = &cp;
         // Fixed-width UTC timestamps, so text order is time order.
         let taken = cp
             .taken_at
@@ -504,7 +561,7 @@ impl Catalog {
         let meta = serde_json::to_string(cp)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         tx.execute(
-            "INSERT OR REPLACE INTO checkpoints (session_id, taken_at, meta, patch_key, untracked_key, bundle_key)
+            "INSERT INTO checkpoints (session_id, taken_at, meta, patch_key, untracked_key, bundle_key)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![cp.session_id, taken, meta, blobs.patch_key, blobs.untracked_key, blobs.bundle_key],
         )?;
@@ -533,7 +590,7 @@ impl Catalog {
             )?;
         }
         tx.commit()?;
-        Ok(true)
+        Ok(Some(stamped))
     }
 
     /// The remote of the session's first checkpoint; `None` before any.
@@ -1007,7 +1064,15 @@ mod tests {
     fn placement_rules() {
         use Placement::*;
         assert_eq!(place_chunk(None, 0, 0, 10), Append);
-        assert_eq!(place_chunk(None, 3, 5, 10), Conflict(off(3, 0)));
+        // A stream starts at generation 0.
+        assert_eq!(place_chunk(None, 3, 5, 10), Conflict(off(0, 0)));
+        assert_eq!(place_chunk(None, 3, 0, 10), Conflict(off(0, 0)));
+        // Generations go up by exactly one.
+        assert_eq!(place_chunk(Some(off(0, 10)), 5, 0, 4), Conflict(off(1, 0)));
+        assert_eq!(
+            place_chunk(Some(off(0, 10)), u64::MAX, 0, 4),
+            Conflict(off(1, 0))
+        );
         assert_eq!(place_chunk(Some(off(0, 10)), 0, 10, 20), Append);
         assert_eq!(
             place_chunk(Some(off(0, 10)), 0, 0, 10),
@@ -1163,7 +1228,8 @@ mod tests {
             ..Default::default()
         };
         for (i, ms) in [1_000, 2_000, 3_000].iter().enumerate() {
-            cat.add_checkpoint(&checkpoint(*ms, "h", true), &blobs(&i.to_string()))
+            let cp = checkpoint(*ms, "h", true);
+            cat.add_checkpoint(&cp, &blobs(&i.to_string()), cp.taken_at)
                 .unwrap();
         }
 
@@ -1249,23 +1315,33 @@ mod tests {
     fn checkpoints_update_the_session_from_the_newest() {
         let mut cat = Catalog::open_in_memory().unwrap();
         let blobs = CheckpointBlobs::default();
+        let at = |ms| DateTime::from_timestamp_millis(ms).unwrap();
         // Unknown session: refused, nothing stored.
         assert!(
-            !cat.add_checkpoint(&checkpoint(1_000, "aaa", true), &blobs)
+            cat.add_checkpoint(&checkpoint(1_000, "aaa", true), &blobs, at(1_000))
                 .unwrap()
+                .is_none()
         );
         assert!(cat.checkpoints("s").unwrap().is_empty());
 
         commit(&mut cat, "p0", 0, 0, 10, &SessionMetaUpdate::default()).unwrap();
-        assert!(
-            cat.add_checkpoint(&checkpoint(2_000, "bbb", true), &blobs)
-                .unwrap()
-        );
-        // An older one arriving late is kept but does not win.
-        assert!(
-            cat.add_checkpoint(&checkpoint(1_000, "aaa", false), &blobs)
-                .unwrap()
-        );
+        // A client-chosen time far in the future is ignored: the server
+        // stamps its own.
+        let stamped = cat
+            .add_checkpoint(
+                &checkpoint(9_999_999_999_999, "aaa", false),
+                &blobs,
+                at(2_000),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(stamped, at(2_000));
+        // A second in the same millisecond lands just after; nothing is replaced.
+        let second = cat
+            .add_checkpoint(&checkpoint(1, "bbb", true), &blobs, at(2_000))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second, at(2_001));
 
         let r = cat.get("s").unwrap().unwrap();
         assert_eq!(r.head_commit.as_deref(), Some("bbb"));
@@ -1274,9 +1350,12 @@ mod tests {
         let cps = cat.checkpoints("s").unwrap();
         assert_eq!(
             cps.iter()
-                .map(|c| c.0.head_commit.clone().unwrap())
+                .map(|c| (c.0.head_commit.clone().unwrap(), c.0.taken_at))
                 .collect::<Vec<_>>(),
-            ["bbb", "aaa"]
+            [
+                ("bbb".to_string(), at(2_001)),
+                ("aaa".to_string(), at(2_000))
+            ]
         );
         // The repo filter now finds it.
         let q = SessionQuery {
@@ -1327,11 +1406,11 @@ mod tests {
         let blobs = CheckpointBlobs::default();
         commit(&mut cat, "p0", 0, 0, 10, &SessionMetaUpdate::default()).unwrap();
         assert_eq!(cat.pinned_remote("s").unwrap(), None);
-        cat.add_checkpoint(&checkpoint(1_000, "aaa", false), &blobs)
+        cat.add_checkpoint(&checkpoint(1_000, "aaa", false), &blobs, Utc::now())
             .unwrap();
         let mut moved = checkpoint(2_000, "bbb", false);
         moved.repo_remote = Some("https://evil.example/x.git".into());
-        cat.add_checkpoint(&moved, &blobs).unwrap();
+        cat.add_checkpoint(&moved, &blobs, Utc::now()).unwrap();
         // Retention dropping the first checkpoint doesn't unpin it either.
         cat.prune_checkpoints(1).unwrap();
         assert_eq!(

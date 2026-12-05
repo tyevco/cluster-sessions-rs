@@ -140,6 +140,7 @@ pub async fn run(cmd: Command, client: &ClientArgs) -> anyhow::Result<()> {
                 pod,
                 q: query,
                 limit: Some(limit),
+                id_prefix: None,
             };
             let rows = Api::new(client)?.list(&q).await?;
             if json {
@@ -545,27 +546,42 @@ impl Api {
             .await
     }
 
-    /// A full session id from an id or a unique prefix of one.
+    /// A full session id from an id or a prefix matching exactly one
+    /// session (searched by the server, over every session this caller may
+    /// see); an ambiguous prefix lists the candidates.
     async fn resolve(&self, prefix: &str) -> anyhow::Result<String> {
         if is_uuid(prefix) {
-            return Ok(prefix.to_owned());
+            return Ok(prefix.to_ascii_lowercase());
         }
-        let all = self
+        let prefix = prefix.to_ascii_lowercase();
+        anyhow::ensure!(
+            !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_hexdigit() || c == '-'),
+            "{prefix:?} is not a session id or a prefix of one"
+        );
+        let m = self
             .list(&SessionQuery {
-                limit: Some(500),
+                id_prefix: Some(prefix.clone()),
+                limit: Some(20),
                 ..Default::default()
             })
             .await?;
-        let m: Vec<_> = all
-            .iter()
-            .filter(|r| r.session_id.starts_with(prefix))
-            .collect();
         match m.as_slice() {
             [one] => Ok(one.session_id.clone()),
-            [] => anyhow::bail!("no session starts with {prefix} (among the 500 most recent)"),
+            [] => anyhow::bail!("no session starts with {prefix}"),
             many => anyhow::bail!(
-                "{prefix} matches {} sessions; give more of the id",
-                many.len()
+                "{prefix} matches {}{} sessions; give the full id:\n{}",
+                if many.len() >= 20 { "at least " } else { "" },
+                many.len(),
+                many.iter()
+                    .map(|r| format!(
+                        "  {}  {}  {}  {}",
+                        r.session_id,
+                        r.status.as_str(),
+                        r.pod_name,
+                        one_line(r.summary.as_deref().unwrap_or(""), 50)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             ),
         }
     }

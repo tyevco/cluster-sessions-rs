@@ -4,9 +4,9 @@
 //! ```text
 //! <session-id>/gen-<N>/chunk-<offset-start:020>.jsonl.zst   appended ranges
 //! <session-id>/gen-<N>/transcript.jsonl.zst                 after compaction
-//! <session-id>/ckpt-<unix-ms>/meta.json
-//! <session-id>/ckpt-<unix-ms>/patch.diff.zst
-//! <session-id>/ckpt-<unix-ms>/untracked.tar.zst
+//! <session-id>/ckpt-<unix-ms>-<nonce>/patch.diff.zst
+//! <session-id>/ckpt-<unix-ms>-<nonce>/untracked.tar.zst
+//! <session-id>/ckpt-<unix-ms>-<nonce>/unpushed.bundle.zst
 //! ```
 //!
 //! Chunk offsets are zero-padded so a plain key listing is in offset order.
@@ -89,14 +89,24 @@ pub enum CheckpointPart {
     Bundle,
 }
 
-pub fn checkpoint_key(session_id: &str, taken_at: DateTime<Utc>, part: CheckpointPart) -> String {
+/// A checkpoint's blob. `nonce` makes every upload's folder its own, so
+/// two in the same millisecond never overwrite each other.
+pub fn checkpoint_key(
+    session_id: &str,
+    taken_at: DateTime<Utc>,
+    nonce: u64,
+    part: CheckpointPart,
+) -> String {
     let file = match part {
         CheckpointPart::Meta => "meta.json",
         CheckpointPart::Patch => "patch.diff.zst",
         CheckpointPart::Untracked => "untracked.tar.zst",
         CheckpointPart::Bundle => "unpushed.bundle.zst",
     };
-    format!("{session_id}/ckpt-{}/{file}", taken_at.timestamp_millis())
+    format!(
+        "{session_id}/ckpt-{}-{nonce}/{file}",
+        taken_at.timestamp_millis()
+    )
 }
 
 #[cfg(test)]
@@ -126,8 +136,8 @@ mod tests {
     fn checkpoint_parts_share_a_folder() {
         let at = DateTime::from_timestamp_millis(1_764_870_990_123).unwrap();
         assert_eq!(
-            checkpoint_key("s", at, CheckpointPart::Patch),
-            "s/ckpt-1764870990123/patch.diff.zst"
+            checkpoint_key("s", at, 7, CheckpointPart::Patch),
+            "s/ckpt-1764870990123-7/patch.diff.zst"
         );
         assert_eq!(compacted_key("s", 0), "s/gen-0/transcript.jsonl.zst");
     }

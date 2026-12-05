@@ -69,7 +69,9 @@ pub async fn compact(state: &AppState, id: &str, file: Option<&str>) -> anyhow::
     if chunks.len() < 2 {
         return Ok(false);
     }
-    let mut plain = Vec::new();
+    // Decompress each chunk straight into the encoder: only the merged,
+    // compressed object and one chunk are in memory at a time.
+    let mut enc = zstd::Encoder::new(Vec::new(), 9)?;
     let mut at = 0;
     for c in &chunks {
         anyhow::ensure!(c.offset_start == at, "gap at byte {at}");
@@ -79,20 +81,23 @@ pub async fn compact(state: &AppState, id: &str, file: Option<&str>) -> anyhow::
             .await?
             .bytes()
             .await?;
-        plain.extend(zstd::decode_all(&blob[..])?);
+        let want = c.offset_end - c.offset_start;
+        let n = std::io::copy(
+            &mut std::io::Read::take(zstd::Decoder::new(&blob[..])?, want + 1),
+            &mut enc,
+        )?;
+        anyhow::ensure!(
+            n == want,
+            "chunk at {at} holds {n} bytes, offsets say {want}"
+        );
         at = c.offset_end;
     }
-    anyhow::ensure!(
-        plain.len() as u64 == at,
-        "chunks hold {} bytes, offsets say {at}",
-        plain.len()
-    );
 
     let key = match file {
         None => compacted_key(id, generation),
         Some(p) => compacted_file_key(id, p, generation),
     };
-    let merged = zstd::encode_all(&plain[..], 9)?;
+    let merged = enc.finish()?;
     state
         .store
         .put(&key.as_str().into(), PutPayload::from(merged))

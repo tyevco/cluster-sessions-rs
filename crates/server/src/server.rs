@@ -43,6 +43,31 @@ struct DetailQuery {
     tail: Option<usize>,
 }
 
+/// Caps that keep one pod from exhausting the server.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_sessions_per_pod: u64,
+    pub max_generation_bytes: u64,
+    pub max_files_per_session: u64,
+    pub max_concurrent_requests: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_sessions_per_pod: 500,
+            max_generation_bytes: 1024 * 1024 * 1024,
+            max_files_per_session: 10_000,
+            max_concurrent_requests: 64,
+        }
+    }
+}
+
+/// Checkpoint uploads buffered at once (each up to ~86 MB).
+const CHECKPOINT_SLOTS: usize = 4;
+/// How long a request waits for a slot before `503`.
+const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub struct AppState {
     pub token: String,
     pub catalog: Mutex<Catalog>,
@@ -58,6 +83,9 @@ pub struct AppState {
     pub verifier: Option<Arc<dyn TokenVerifier>>,
     /// The worker pods that exist, for refusing a token of a pod that is gone.
     pub worker_pods: crate::watcher::WorkerPods,
+    pub limits: Limits,
+    request_slots: Arc<tokio::sync::Semaphore>,
+    checkpoint_slots: tokio::sync::Semaphore,
 }
 
 impl AppState {
@@ -71,7 +99,19 @@ impl AppState {
             allow_local_remotes: false,
             verifier: None,
             worker_pods: Default::default(),
+            limits: Limits::default(),
+            request_slots: Arc::new(tokio::sync::Semaphore::new(
+                Limits::default().max_concurrent_requests,
+            )),
+            checkpoint_slots: tokio::sync::Semaphore::new(CHECKPOINT_SLOTS),
         }
+    }
+
+    pub fn set_limits(&mut self, limits: Limits) {
+        self.request_slots = Arc::new(tokio::sync::Semaphore::new(
+            limits.max_concurrent_requests.max(1),
+        ));
+        self.limits = limits;
     }
 
     fn catalog(&self) -> std::sync::MutexGuard<'_, Catalog> {
@@ -108,7 +148,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         // two downloads above; there is nothing for the server to push.
         .route("/sessions/{id}/claim", post(claim_session))
         .route("/sessions/{id}/restore", post(not_implemented))
-        .layer(middleware::from_fn_with_state(state.clone(), require_token));
+        .layer(middleware::from_fn_with_state(state.clone(), require_token))
+        // Outermost: also bounds token reviews.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            limit_concurrency,
+        ));
 
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -127,6 +172,12 @@ pub enum ApiError {
     /// Live on another pod.
     #[error("{0}")]
     Live(String),
+    #[error("{0}")]
+    TooLarge(String),
+    #[error("{0}")]
+    TooMany(String),
+    #[error("busy")]
+    Busy,
     #[error("conflict")]
     Conflict(ChunkAck),
     #[error(transparent)]
@@ -156,6 +207,9 @@ impl IntoResponse for ApiError {
             Self::NotFound => StatusCode::NOT_FOUND.into_response(),
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, m).into_response(),
             Self::Live(m) => (StatusCode::CONFLICT, m).into_response(),
+            Self::TooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m).into_response(),
+            Self::TooMany(m) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
+            Self::Busy => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             Self::Conflict(ack) => (StatusCode::CONFLICT, Json(ack)).into_response(),
             Self::Internal(e) => {
                 tracing::error!(error = %e, "request failed");
@@ -279,6 +333,10 @@ fn chunk_headers(h: &HeaderMap) -> ApiResult<ChunkHeaders> {
     if parsed.offset_end <= parsed.offset_start {
         return Err(bad("empty or inverted range"));
     }
+    // The catalog stores them as SQLite integers.
+    if parsed.generation > i64::MAX as u64 || parsed.offset_end > i64::MAX as u64 {
+        return Err(bad("generation or offset out of range"));
+    }
     if parsed.offset_end - parsed.offset_start > MAX_CHUNK_BYTES {
         return Err(bad("chunk too large"));
     }
@@ -329,9 +387,24 @@ async fn upload_chunk(
         return upload_file_chunk(&state, &session_id, path, &h, body).await;
     }
 
+    if h.offset_end > state.limits.max_generation_bytes {
+        return Err(ApiError::TooLarge(format!(
+            "a transcript generation may hold at most {} bytes",
+            state.limits.max_generation_bytes
+        )));
+    }
     let _guard = state.upload_lock.lock().await;
     require_owner(&state, &session_id, &h.pod, false)?;
     let current = state.catalog().offset(&session_id)?;
+    if current.is_none() {
+        let owned = state.catalog().owned_count(&h.pod)?;
+        if owned >= state.limits.max_sessions_per_pod {
+            return Err(ApiError::TooMany(format!(
+                "pod {} already has {owned} sessions (cap {})",
+                h.pod, state.limits.max_sessions_per_pod
+            )));
+        }
+    }
     match place_chunk(current, h.generation, h.offset_start, h.offset_end) {
         Placement::Append => {}
         Placement::Duplicate(offset) => return Ok(Json(ChunkAck { offset })),
@@ -455,9 +528,23 @@ async fn upload_file_chunk(
     h: &ChunkHeaders,
     body: Bytes,
 ) -> ApiResult<Json<ChunkAck>> {
+    if h.offset_end > state.limits.max_generation_bytes {
+        return Err(ApiError::TooLarge(format!(
+            "a folder file may hold at most {} bytes",
+            state.limits.max_generation_bytes
+        )));
+    }
     let _guard = state.upload_lock.lock().await;
     require_owner(state, session_id, &h.pod, true)?;
     let current = state.catalog().file_offset(session_id, path)?;
+    if current.is_none()
+        && state.catalog().file_count(session_id)? >= state.limits.max_files_per_session
+    {
+        return Err(ApiError::TooMany(format!(
+            "a session keeps at most {} folder files",
+            state.limits.max_files_per_session
+        )));
+    }
     match place_chunk(current, h.generation, h.offset_start, h.offset_end) {
         Placement::Append => {}
         Placement::Duplicate(offset) => return Ok(Json(ChunkAck { offset })),
@@ -511,24 +598,8 @@ async fn download_session_file(
             .ok_or(ApiError::NotFound)?;
         cat.file_chunks(&session_id, path, off.generation)?
     };
-    let mut out = Vec::new();
-    let mut at = 0u64;
-    for c in &chunks {
-        if c.offset_start != at {
-            return Err(ApiError::Internal(anyhow::anyhow!(
-                "backup of {path} has a gap at byte {at}"
-            )));
-        }
-        let blob = state
-            .store
-            .get(&c.blob_key.as_str().into())
-            .await?
-            .bytes()
-            .await?;
-        out.extend(zstd::stream::decode_all(&blob[..]).map_err(anyhow::Error::from)?);
-        at = c.offset_end;
-    }
-    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], out).into_response())
+    let body = stream_chunks(&state, chunks, path)?;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], body).into_response())
 }
 
 /// `POST /v1/sessions/{id}/checkpoint`: the meta part plus optional blobs.
@@ -544,6 +615,10 @@ async fn upload_checkpoint(
     if let Some(p) = caller.pod() {
         require_owner(&state, &session_id, p, true)?;
     }
+    let _slot = tokio::time::timeout(SLOT_WAIT, state.checkpoint_slots.acquire())
+        .await
+        .map_err(|_| ApiError::Busy)?
+        .map_err(|_| ApiError::Busy)?;
     let (mut meta, mut patch, mut untracked, mut bundle) = (None, None, None, None);
     while let Some(field) = form
         .next_field()
@@ -617,6 +692,10 @@ async fn upload_checkpoint(
         None => {}
     }
 
+    // The server's clock names the checkpoint, not the client's `taken_at`.
+    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = Utc::now();
+    let nonce = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut blobs = CheckpointBlobs::default();
     for (blob, part, slot) in [
         (patch, CheckpointPart::Patch, &mut blobs.patch_key),
@@ -628,7 +707,7 @@ async fn upload_checkpoint(
         (bundle, CheckpointPart::Bundle, &mut blobs.bundle_key),
     ] {
         if let Some(data) = blob.filter(|b| !b.is_empty()) {
-            let key = checkpoint_key(&session_id, meta.taken_at, part);
+            let key = checkpoint_key(&session_id, now, nonce, part);
             state
                 .store
                 .put(&key.as_str().into(), PutPayload::from_bytes(data))
@@ -636,7 +715,15 @@ async fn upload_checkpoint(
             *slot = Some(key);
         }
     }
-    if !state.catalog().add_checkpoint(&meta, &blobs)? {
+    let added = state.catalog().add_checkpoint(&meta, &blobs, now);
+    if !matches!(added, Ok(Some(_))) {
+        for k in [&blobs.patch_key, &blobs.untracked_key, &blobs.bundle_key]
+            .into_iter()
+            .flatten()
+        {
+            let _ = state.store.delete(&k.as_str().into()).await;
+        }
+        added?;
         return Err(ApiError::NotFound);
     }
     tracing::info!(session = %session_id, head = ?meta.head_commit, dirty = meta.is_dirty(), truncated = meta.truncated, "checkpoint");
@@ -648,6 +735,11 @@ async fn list_sessions(
     Extension(caller): Extension<Caller>,
     Query(q): Query<SessionQuery>,
 ) -> ApiResult<Json<Vec<SessionRecord>>> {
+    if let Some(p) = &q.id_prefix
+        && !p.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return Err(bad("id_prefix is hex digits and '-'"));
+    }
     Ok(Json(state.catalog().query(&q, caller.pod())?))
 }
 
@@ -662,25 +754,93 @@ async fn download_transcript(
     let chunks = state
         .catalog()
         .chunks(&session_id, record.offset.generation)?;
-    let mut out = Vec::new();
+    let body = stream_chunks(&state, chunks, &session_id)?;
+    Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
+}
+
+/// A stream's chunks, decompressed one after another as the client reads
+/// them, so a download never holds the whole stream in memory. Gaps are
+/// caught before the first byte; a blob that fails mid-way aborts the body.
+fn stream_chunks(
+    state: &AppState,
+    chunks: Vec<crate::catalog::StoredChunk>,
+    what: &str,
+) -> ApiResult<axum::body::Body> {
     let mut at = 0u64;
     for c in &chunks {
         if c.offset_start != at {
             return Err(ApiError::Internal(anyhow::anyhow!(
-                "backup of {session_id} has a gap at byte {at} (next chunk starts at {})",
+                "backup of {what} has a gap at byte {at} (next chunk starts at {})",
                 c.offset_start
             )));
         }
-        let blob = state
-            .store
-            .get(&c.blob_key.as_str().into())
-            .await?
-            .bytes()
-            .await?;
-        out.extend(zstd::stream::decode_all(&blob[..]).map_err(anyhow::Error::from)?);
         at = c.offset_end;
     }
-    Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], out).into_response())
+    let store = state.store.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
+    tokio::spawn(async move {
+        for c in chunks {
+            let blob = match store.get(&c.blob_key.as_str().into()).await {
+                Ok(r) => r.bytes().await,
+                Err(e) => Err(e),
+            };
+            let blob = match blob {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e))).await;
+                    return;
+                }
+            };
+            let want = c.offset_end - c.offset_start;
+            let tx2 = tx.clone();
+            let decoded = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+                use std::io::Read;
+                let mut dec = zstd::stream::Decoder::new(&blob[..])?.take(want + 1);
+                let mut buf = vec![0u8; 256 * 1024];
+                let mut got = 0u64;
+                loop {
+                    let n = dec.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    got += n as u64;
+                    if got > want {
+                        break;
+                    }
+                    if tx2
+                        .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .is_err()
+                    {
+                        return Ok(false); // the client went away
+                    }
+                }
+                if got != want {
+                    return Err(std::io::Error::other(format!(
+                        "chunk at {} holds {got} bytes, offsets say {want}",
+                        c.offset_start
+                    )));
+                }
+                Ok(true)
+            })
+            .await;
+            match decoded {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return,
+                Ok(Err(e)) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e))).await;
+                    return;
+                }
+            }
+        }
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Ok(axum::body::Body::from_stream(stream))
 }
 
 /// `GET /v1/sessions/{id}/checkpoint/{patch|untracked}`: a blob of the newest
@@ -805,6 +965,20 @@ async fn require_token(
     };
     req.extensions_mut().insert(caller);
     Ok(next.run(req).await)
+}
+
+/// Bounds the requests served at once; a request that waits too long for a
+/// slot gets `503` (agents retry).
+async fn limit_concurrency(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let slots = state.request_slots.clone();
+    match tokio::time::timeout(SLOT_WAIT, slots.acquire_owned()).await {
+        Ok(Ok(_permit)) => next.run(req).await,
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "server busy").into_response(),
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1078,6 +1252,123 @@ mod tests {
             .0,
             StatusCode::OK
         );
+    }
+
+    fn chunk_for(id: &str, generation: u64, start: u64, plain: &[u8]) -> axum::http::Request<Body> {
+        let mut r = chunk_req(generation, start, plain);
+        *r.uri_mut() = format!("/v1/sessions/{id}/chunks").parse().unwrap();
+        r
+    }
+
+    #[tokio::test]
+    async fn one_pod_cannot_exhaust_the_server() {
+        let mut st = AppState::new(
+            "secret".into(),
+            Catalog::open_in_memory().unwrap(),
+            Arc::new(InMemory::new()),
+        );
+        st.set_limits(Limits {
+            max_sessions_per_pod: 2,
+            max_generation_bytes: 64,
+            max_files_per_session: 1,
+            max_concurrent_requests: 8,
+        });
+        let st = Arc::new(st);
+        let app = router(st.clone());
+        let line = b"{}\n";
+        let ids = [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+            "00000000-0000-4000-8000-000000000003",
+        ];
+        assert_eq!(
+            send(&app, chunk_for(ids[0], 0, 0, line)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&app, chunk_for(ids[1], 0, 0, line)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&app, chunk_for(ids[2], 0, 0, line)).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Archived ones don't count.
+        st.catalog().mark_pod_crashed("herdr-worker-0").unwrap();
+        st.catalog()
+            .archive_quiet(Utc::now() + chrono::Duration::seconds(5))
+            .unwrap();
+        assert_eq!(
+            send(&app, chunk_for(ids[2], 0, 0, line)).await.0,
+            StatusCode::OK
+        );
+
+        // A generation can't grow past its cap.
+        let big = [b'x'; 70];
+        let mut big = big.to_vec();
+        big.push(b'\n');
+        assert_eq!(
+            send(&app, chunk_for(ids[2], 0, 3, &big)).await.0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        // Nor a session collect folder files without end.
+        let file = |path: &str| {
+            let mut r = chunk_for(ids[2], 0, 0, line);
+            r.headers_mut().insert(headers::FILE, path.parse().unwrap());
+            r
+        };
+        assert_eq!(send(&app, file("a.jsonl")).await.0, StatusCode::OK);
+        assert_eq!(
+            send(&app, file("b.jsonl")).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Generations past SQLite's integers are refused outright.
+        assert_eq!(
+            send(&app, chunk_for(ids[2], u64::MAX, 0, line)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn prefixes_are_matched_by_the_server() {
+        let app = app();
+        let line = b"{}\n";
+        for id in [
+            "abcd0000-0000-4000-8000-000000000001",
+            "abcd0000-0000-4000-8000-000000000002",
+            "ffff0000-0000-4000-8000-000000000003",
+        ] {
+            assert_eq!(
+                send(&app, chunk_for(id, 0, 0, line)).await.0,
+                StatusCode::OK
+            );
+        }
+        let count = |body: &Bytes| {
+            serde_json::from_slice::<Vec<SessionRecord>>(body)
+                .unwrap()
+                .len()
+        };
+        let (_, b) = send(&app, get("/v1/sessions?id_prefix=abcd", "secret")).await;
+        assert_eq!(count(&b), 2);
+        let (_, b) = send(&app, get("/v1/sessions?id_prefix=ffff", "secret")).await;
+        assert_eq!(count(&b), 1);
+        assert_eq!(
+            send(&app, get("/v1/sessions?id_prefix=a%25", "secret"))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_times_are_the_servers() {
+        let app = app();
+        // A transcript line claiming to be from the far future.
+        let line = b"{\"type\":\"user\",\"timestamp\":\"2099-01-01T00:00:00Z\"}\n";
+        assert_eq!(send(&app, chunk_req(0, 0, line)).await.0, StatusCode::OK);
+        let (_, b) = send(&app, get(&format!("/v1/sessions/{ID}"), "secret")).await;
+        let d: SessionDetail = serde_json::from_slice(&b).unwrap();
+        assert!(d.record.last_active_at <= Utc::now());
     }
 
     #[tokio::test]

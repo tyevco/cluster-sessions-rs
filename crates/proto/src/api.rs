@@ -188,6 +188,9 @@ pub struct SessionQuery {
     pub q: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// Sessions whose id starts with this (hex digits and `-`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_prefix: Option<String>,
 }
 
 /// `GET /v1/sessions/{id}`.
