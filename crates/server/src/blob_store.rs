@@ -59,6 +59,14 @@ pub fn chunk_key(session_id: &str, generation: u64, offset_start: u64) -> String
     )
 }
 
+/// A chunk of a file in the session's folder. The path is hashed into the
+/// key, so any file name maps to a safe, fixed-length object name.
+pub fn file_chunk_key(session_id: &str, path: &str, generation: u64, offset_start: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let h = hex::encode(&Sha256::digest(path.as_bytes())[..12]);
+    format!("{session_id}/files/{h}/gen-{generation}/chunk-{offset_start:020}.zst")
+}
+
 pub fn compacted_key(session_id: &str, generation: u64) -> String {
     format!(
         "{}/transcript.jsonl.zst",

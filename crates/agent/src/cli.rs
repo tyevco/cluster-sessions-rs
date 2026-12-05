@@ -345,10 +345,58 @@ pub async fn restore_into(
         bundle,
     };
     let opts = crate::hydrator::RestoreOptions { no_git_patch };
-    let report =
-        tokio::task::spawn_blocking(move || crate::hydrator::hydrate(&config_dir, &input, opts))
-            .await??;
+    let cwd = r.cwd.clone();
+    let dir = config_dir.clone();
+    let mut report =
+        tokio::task::spawn_blocking(move || crate::hydrator::hydrate(&dir, &input, opts)).await??;
+
+    // The session's folder (subagent transcripts, tool output), file by file.
+    let files: Vec<cluster_sessions_proto::SessionFile> = api
+        .get(&format!("/sessions/{id}/files"), &())
+        .await
+        .unwrap_or_default();
+    let (mut written, mut kept) = (0, 0);
+    for f in &files {
+        let Some(data) = api
+            .bytes(&format!(
+                "/sessions/{id}/file?path={}",
+                query_escape(&f.path)
+            ))
+            .await?
+        else {
+            continue;
+        };
+        let (cfg, cwd, id2, rel) = (config_dir.clone(), cwd.clone(), id.clone(), f.path.clone());
+        let new = tokio::task::spawn_blocking(move || {
+            crate::hydrator::write_session_file(&cfg, &cwd, &id2, &rel, &data)
+        })
+        .await??;
+        if new { written += 1 } else { kept += 1 }
+    }
+    if !files.is_empty() {
+        report.steps.push(format!(
+            "restored {written} file(s) of the session's folder (subagents, tool output){}",
+            if kept > 0 {
+                format!(", kept {kept} already there")
+            } else {
+                String::new()
+            }
+        ));
+    }
     Ok((id, report))
+}
+
+/// Percent-encodes a query value.
+fn query_escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"/._-~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 fn shell_quote(s: &str) -> String {

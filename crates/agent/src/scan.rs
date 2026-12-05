@@ -55,6 +55,46 @@ pub fn scan_transcripts(config_dir: &Path) -> std::io::Result<Vec<FoundTranscrip
     Ok(found)
 }
 
+/// Every file inside the sessions' folders (`projects/<enc>/<uuid>/...`).
+pub fn scan_session_files(config_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let projects = config_dir.join("projects");
+    let mut out = Vec::new();
+    let dirs = match std::fs::read_dir(&projects) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
+    };
+    for enc in dirs.flatten() {
+        if !enc.file_type()?.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(enc.path())?.flatten() {
+            let is_session_dir = entry.file_type()?.is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(cluster_sessions_proto::paths::is_uuid);
+            if is_session_dir {
+                walk(&entry.path(), &mut out)?;
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let t = e.file_type()?;
+        if t.is_dir() {
+            walk(&e.path(), out)?;
+        } else if t.is_file() {
+            out.push(e.path());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
