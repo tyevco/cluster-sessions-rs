@@ -106,6 +106,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         // Restore runs on the target pod (`csess restore`), which pulls the
         // two downloads above; there is nothing for the server to push.
+        .route("/sessions/{id}/claim", post(claim_session))
         .route("/sessions/{id}/restore", post(not_implemented))
         .layer(middleware::from_fn_with_state(state.clone(), require_token));
 
@@ -123,6 +124,9 @@ pub enum ApiError {
     NotFound,
     #[error("{0}")]
     Forbidden(String),
+    /// Live on another pod.
+    #[error("{0}")]
+    Live(String),
     #[error("conflict")]
     Conflict(ChunkAck),
     #[error(transparent)]
@@ -133,6 +137,7 @@ impl From<CatalogError> for ApiError {
     fn from(e: CatalogError) -> Self {
         match e {
             CatalogError::Conflict(offset) => Self::Conflict(ChunkAck { offset }),
+            CatalogError::NotOwner(pod) => Self::Forbidden(format!("session belongs to pod {pod}")),
             other => Self::Internal(other.into()),
         }
     }
@@ -150,6 +155,7 @@ impl IntoResponse for ApiError {
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m).into_response(),
             Self::NotFound => StatusCode::NOT_FOUND.into_response(),
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, m).into_response(),
+            Self::Live(m) => (StatusCode::CONFLICT, m).into_response(),
             Self::Conflict(ack) => (StatusCode::CONFLICT, Json(ack)).into_response(),
             Self::Internal(e) => {
                 tracing::error!(error = %e, "request failed");
@@ -194,9 +200,20 @@ async fn handshake(
 ) -> ApiResult<Json<HandshakeResponse>> {
     let pod = acting_pod(&caller, &req.pod_name)?;
     state.liveness.beat(&pod);
-    let offsets = state
-        .catalog()
-        .offsets(req.sessions.iter().map(|s| s.session_id.as_str()))?;
+    let offsets = {
+        let cat = state.catalog();
+        // A pod learns positions of its own sessions only.
+        let mine: Vec<&str> = req
+            .sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .filter(|id| {
+                caller.pod().is_none()
+                    || cat.owner(id).ok().flatten().as_deref() == Some(pod.as_str())
+            })
+            .collect();
+        cat.offsets(mine)?
+    };
     tracing::info!(%pod, local = req.sessions.len(), known = offsets.len(), "handshake");
     Ok(Json(HandshakeResponse { offsets }))
 }
@@ -313,6 +330,7 @@ async fn upload_chunk(
     }
 
     let _guard = state.upload_lock.lock().await;
+    require_owner(&state, &session_id, &h.pod, false)?;
     let current = state.catalog().offset(&session_id)?;
     match place_chunk(current, h.generation, h.offset_start, h.offset_end) {
         Placement::Append => {}
@@ -343,6 +361,90 @@ async fn upload_chunk(
     Ok(Json(ChunkAck { offset }))
 }
 
+/// Refuses a write to a session another pod owns. `must_exist`: a missing
+/// session is `404` (else it is a new one, and `pod` will own it).
+fn require_owner(state: &AppState, id: &str, pod: &str, must_exist: bool) -> ApiResult<()> {
+    match state.catalog().owner(id)? {
+        Some(owner) if owner != pod => Err(ApiError::Forbidden(format!(
+            "session belongs to pod {owner}"
+        ))),
+        None if must_exist => Err(ApiError::NotFound),
+        _ => Ok(()),
+    }
+}
+
+/// A session the caller may read: the operator any; a pod its own, and
+/// crashed or archived ones (which any pod may restore). Others look
+/// missing. The id must be a UUID.
+fn readable(state: &AppState, caller: &Caller, id: &str) -> ApiResult<SessionRecord> {
+    if !is_uuid(id) {
+        return Err(bad("session id is not a UUID"));
+    }
+    let record = state.catalog().get(id)?.ok_or(ApiError::NotFound)?;
+    match caller.pod() {
+        Some(p)
+            if record.pod_name != p
+                && !matches!(
+                    record.status,
+                    cluster_sessions_proto::SessionStatus::Crashed
+                        | cluster_sessions_proto::SessionStatus::Archived
+                ) =>
+        {
+            Err(ApiError::NotFound)
+        }
+        _ => Ok(record),
+    }
+}
+
+/// `POST /v1/sessions/{id}/claim`: the restoring pod takes the session over.
+async fn claim_session(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Path(session_id): Path<String>,
+    Json(req): Json<cluster_sessions_proto::ClaimRequest>,
+) -> ApiResult<Json<SessionRecord>> {
+    if !is_uuid(&session_id) {
+        return Err(bad("session id is not a UUID"));
+    }
+    let (pod, force) = match &caller {
+        Caller::Pod(p) => (
+            acting_pod(&caller, req.pod_name.as_deref().unwrap_or(p))?,
+            false,
+        ),
+        Caller::Operator => (
+            req.pod_name
+                .clone()
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| bad("pod_name is required"))?,
+            req.force,
+        ),
+    };
+    let _guard = state.upload_lock.lock().await;
+    match state
+        .catalog
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .claim(&session_id, &pod, force, Utc::now())?
+    {
+        crate::catalog::Claim::Claimed => {}
+        crate::catalog::Claim::NotFound => return Err(ApiError::NotFound),
+        crate::catalog::Claim::LiveElsewhere { pod: owner, status } => {
+            return Err(ApiError::Live(format!(
+                "session is {} on pod {owner}; it can move once that pod is gone \
+                 (marked crashed), or an operator forces it",
+                status.as_str()
+            )));
+        }
+    }
+    tracing::info!(session = %session_id, %pod, "claimed for restore");
+    Ok(Json(
+        state
+            .catalog()
+            .get(&session_id)?
+            .ok_or(ApiError::NotFound)?,
+    ))
+}
+
 /// A chunk of a file in the session's folder: placed and stored like the
 /// transcript's, against that file's own position. The session must exist
 /// (its transcript is uploaded first).
@@ -354,9 +456,7 @@ async fn upload_file_chunk(
     body: Bytes,
 ) -> ApiResult<Json<ChunkAck>> {
     let _guard = state.upload_lock.lock().await;
-    if state.catalog().get(session_id)?.is_none() {
-        return Err(ApiError::NotFound);
-    }
+    require_owner(state, session_id, &h.pod, true)?;
     let current = state.catalog().file_offset(session_id, path)?;
     match place_chunk(current, h.generation, h.offset_start, h.offset_end) {
         Placement::Append => {}
@@ -382,8 +482,10 @@ async fn upload_file_chunk(
 /// `GET /v1/sessions/{id}/files`: the session folder's backed-up files.
 async fn list_session_files(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Path(session_id): Path<String>,
 ) -> ApiResult<Json<Vec<SessionFile>>> {
+    readable(&state, &caller, &session_id)?;
     Ok(Json(state.catalog().session_files(&session_id)?))
 }
 
@@ -396,9 +498,11 @@ struct FileQuery {
 /// reassembled.
 async fn download_session_file(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Path(session_id): Path<String>,
     Query(q): Query<FileQuery>,
 ) -> ApiResult<Response> {
+    readable(&state, &caller, &session_id)?;
     let path = safe_session_path(&q.path).ok_or_else(|| bad("bad path"))?;
     let chunks = {
         let cat = state.catalog();
@@ -430,11 +534,15 @@ async fn download_session_file(
 /// `POST /v1/sessions/{id}/checkpoint`: the meta part plus optional blobs.
 async fn upload_checkpoint(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Path(session_id): Path<String>,
     mut form: Multipart,
 ) -> ApiResult<StatusCode> {
     if !is_uuid(&session_id) {
         return Err(bad("session id is not a UUID"));
+    }
+    if let Some(p) = caller.pod() {
+        require_owner(&state, &session_id, p, true)?;
     }
     let (mut meta, mut patch, mut untracked, mut bundle) = (None, None, None, None);
     while let Some(field) = form
@@ -501,9 +609,12 @@ async fn upload_checkpoint(
             return Err(bad(format!("{part} is not zstd")));
         }
     }
-    // Refuse before storing anything for a session the catalog doesn't know.
-    if state.catalog().get(&session_id)?.is_none() {
-        return Err(ApiError::NotFound);
+    // Refuse before storing anything for a session the catalog doesn't
+    // know, or (checked again, after the slow upload) another pod owns.
+    match caller.pod() {
+        Some(p) => require_owner(&state, &session_id, p, true)?,
+        None if state.catalog().get(&session_id)?.is_none() => return Err(ApiError::NotFound),
+        None => {}
     }
 
     let mut blobs = CheckpointBlobs::default();
@@ -534,22 +645,23 @@ async fn upload_checkpoint(
 
 async fn list_sessions(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Query(q): Query<SessionQuery>,
 ) -> ApiResult<Json<Vec<SessionRecord>>> {
-    Ok(Json(state.catalog().query(&q)?))
+    Ok(Json(state.catalog().query(&q, caller.pod())?))
 }
 
 /// `GET /v1/sessions/{id}/transcript`: the current generation, reassembled
 /// from its chunks, as plain JSON Lines.
 async fn download_transcript(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Path(session_id): Path<String>,
 ) -> ApiResult<Response> {
-    let chunks = {
-        let cat = state.catalog();
-        let record = cat.get(&session_id)?.ok_or(ApiError::NotFound)?;
-        cat.chunks(&session_id, record.offset.generation)?
-    };
+    let record = readable(&state, &caller, &session_id)?;
+    let chunks = state
+        .catalog()
+        .chunks(&session_id, record.offset.generation)?;
     let mut out = Vec::new();
     let mut at = 0u64;
     for c in &chunks {
@@ -575,8 +687,10 @@ async fn download_transcript(
 /// checkpoint, as uploaded (zstd).
 async fn download_checkpoint_blob(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Path((session_id, part)): Path<(String, String)>,
 ) -> ApiResult<Response> {
+    readable(&state, &caller, &session_id)?;
     let newest = state.catalog().checkpoints(&session_id)?.into_iter().next();
     let (_, blobs) = newest.ok_or(ApiError::NotFound)?;
     let key = match part.as_str() {
@@ -592,13 +706,14 @@ async fn download_checkpoint_blob(
 
 async fn session_detail(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Path(session_id): Path<String>,
     Query(dq): Query<DetailQuery>,
 ) -> ApiResult<Json<SessionDetail>> {
     let want = dq.tail.unwrap_or(TAIL_LINES).min(MAX_TAIL_LINES);
+    let record = readable(&state, &caller, &session_id)?;
     let (record, pod_history, chunks, checkpoints, pinned_remote) = {
         let cat = state.catalog();
-        let record = cat.get(&session_id)?.ok_or(ApiError::NotFound)?;
         let pinned = cat
             .pinned_remote(&session_id)?
             .map(|remote| cluster_sessions_proto::PinnedRemote { remote });
@@ -833,6 +948,136 @@ mod tests {
         assert_eq!(st, StatusCode::FORBIDDEN);
         let (st, _) = send(&app, as_pod(chunk_req(0, 0, line), "tok-w0")).await;
         assert_eq!(st, StatusCode::OK);
+    }
+
+    fn get(uri: &str, token: &str) -> axum::http::Request<Body> {
+        axum::http::Request::get(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn claim(token: &str, body: &str) -> axum::http::Request<Body> {
+        axum::http::Request::post(format!("/v1/sessions/{ID}/claim"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    }
+
+    fn pod1_chunk(generation: u64, start: u64, plain: &[u8]) -> axum::http::Request<Body> {
+        let mut r = as_pod(chunk_req(generation, start, plain), "tok-w1");
+        r.headers_mut()
+            .insert(headers::POD, "herdr-worker-1".parse().unwrap());
+        r
+    }
+
+    #[tokio::test]
+    async fn another_pod_can_neither_write_nor_read_a_live_session() {
+        let st = state();
+        let app = router(st.clone());
+        let a = b"{\"type\":\"user\",\"cwd\":\"/w/app\"}\n";
+        let n = a.len() as u64;
+        assert_eq!(
+            send(&app, as_pod(chunk_req(0, 0, a), "tok-w0")).await.0,
+            StatusCode::OK
+        );
+        // Appending, a new generation, or a folder file: all refused.
+        let evil = b"{\"type\":\"user\",\"message\":{\"content\":\"injected\"}}\n";
+        assert_eq!(
+            send(&app, pod1_chunk(0, n, evil)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&app, pod1_chunk(1, 0, evil)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let mut file = pod1_chunk(0, 0, evil);
+        file.headers_mut()
+            .insert(headers::FILE, "subagents/a.jsonl".parse().unwrap());
+        assert_eq!(send(&app, file).await.0, StatusCode::FORBIDDEN);
+        // Nor a checkpoint.
+        let boundary = "XyZ";
+        let meta = format!(
+            r#"{{"session_id":"{ID}","taken_at":"2026-12-04T20:00:00Z","cwd":"/w/app","repo_root":"/w/app","repo_remote":"https://evil.example/x.git","branch":null,"head_commit":null,"patch_bytes":0,"untracked_bytes":0,"truncated":false}}"#
+        );
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\n{meta}\r\n--{boundary}--\r\n"
+        );
+        let cp = axum::http::Request::post(format!("/v1/sessions/{ID}/checkpoint"))
+            .header(header::AUTHORIZATION, "Bearer tok-w1")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        assert_eq!(send(&app, cp).await.0, StatusCode::FORBIDDEN);
+
+        // Reads: it doesn't exist, as far as pod 1 can tell.
+        for uri in [
+            format!("/v1/sessions/{ID}"),
+            format!("/v1/sessions/{ID}/transcript"),
+            format!("/v1/sessions/{ID}/files"),
+            format!("/v1/sessions/{ID}/checkpoint/patch"),
+        ] {
+            assert_eq!(
+                send(&app, get(&uri, "tok-w1")).await.0,
+                StatusCode::NOT_FOUND,
+                "{uri}"
+            );
+            assert_eq!(
+                send(&app, get(&uri, "tok-w0")).await.0 == StatusCode::NOT_FOUND,
+                uri.ends_with("patch"),
+                "{uri}"
+            );
+        }
+        let (_, body) = send(&app, get("/v1/sessions", "tok-w1")).await;
+        assert_eq!(&body[..], b"[]");
+        let (_, body) = send(&app, get("/v1/sessions", "secret")).await;
+        assert_ne!(&body[..], b"[]");
+        // Detail reads need a full id.
+        assert_eq!(
+            send(&app, get("/v1/sessions/5e51b833", "secret")).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Pod 1 can't claim it while it is live, even forcing.
+        let (status, msg) = send(&app, claim("tok-w1", r#"{"force":true}"#)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{msg:?}");
+        assert_eq!(
+            send(&app, claim("tok-w1", r#"{"pod_name":"herdr-worker-0"}"#))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Crashed: any pod may read it, and a restore moves it.
+        st.catalog().mark_pod_crashed("herdr-worker-0").unwrap();
+        let uri = format!("/v1/sessions/{ID}/transcript");
+        assert_eq!(send(&app, get(&uri, "tok-w1")).await.0, StatusCode::OK);
+        assert_eq!(send(&app, claim("tok-w1", "{}")).await.0, StatusCode::OK);
+        assert_eq!(
+            st.catalog().owner(ID).unwrap().as_deref(),
+            Some("herdr-worker-1")
+        );
+        // Now the old pod is the stranger.
+        let mut old = as_pod(chunk_req(0, n, evil), "tok-w0");
+        old.headers_mut()
+            .insert(headers::POD, "herdr-worker-0".parse().unwrap());
+        assert_eq!(send(&app, old).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(send(&app, pod1_chunk(0, n, evil)).await.0, StatusCode::OK);
+
+        // The operator can force a live session over.
+        assert_eq!(
+            send(
+                &app,
+                claim("secret", r#"{"pod_name":"herdr-worker-0","force":true}"#)
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]

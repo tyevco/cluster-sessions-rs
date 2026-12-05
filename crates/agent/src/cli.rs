@@ -324,6 +324,10 @@ pub async fn restore_into(
             age(Utc::now(), r.last_active_at)
         );
     }
+    // Take it over on the server first: from now on only this pod writes
+    // to it. The server refuses while it is live elsewhere (`--force` is
+    // honoured for the operator token only).
+    api.claim(&id, here, force).await?;
 
     let checkpoint = d.checkpoints.first().cloned();
     let want = |n: u64| checkpoint.is_some() && n > 0 && !no_git_patch;
@@ -476,7 +480,9 @@ impl Api {
         let resp = req.send().await?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
-            anyhow::bail!("not found");
+            anyhow::bail!(
+                "not found (a pod sees only its own sessions, and crashed or archived ones)"
+            );
         }
         if !status.is_success() {
             anyhow::bail!("{status}: {}", resp.text().await.unwrap_or_default());
@@ -507,6 +513,27 @@ impl Api {
             }
             s => anyhow::bail!("{s}: {}", resp.text().await.unwrap_or_default()),
         }
+    }
+
+    /// Makes `pod` the session's owner (`POST /sessions/{id}/claim`).
+    async fn claim(&self, id: &str, pod: &str, force: bool) -> anyhow::Result<SessionRecord> {
+        let req = self.authorize(
+            self.http
+                .post(format!("{}/v1/sessions/{id}/claim", self.base))
+                .json(&cluster_sessions_proto::ClaimRequest {
+                    pod_name: (!pod.is_empty()).then(|| pod.to_owned()),
+                    force,
+                }),
+        )?;
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!(
+                "the server refused the restore ({status}): {}",
+                resp.text().await.unwrap_or_default()
+            );
+        }
+        Ok(resp.json().await?)
     }
 
     async fn list(&self, q: &SessionQuery) -> anyhow::Result<Vec<SessionRecord>> {

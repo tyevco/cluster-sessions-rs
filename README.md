@@ -82,8 +82,12 @@ transcript and the newest checkpoint from the server. From anywhere:
 hc run --on k3s --label herdr-cluster/on=<pod> csess restore <id> --launch
 ```
 
-1. **Guard:** refuses a session still active or idle on another pod (two
-   copies would diverge) unless `--force`.
+1. **Guard and claim:** refuses a session still active or idle on another
+   pod (two copies would diverge). Otherwise the restoring pod claims it
+   (`POST /v1/sessions/{id}/claim`): it becomes the session's owner, the
+   only pod that may write to it from then on, and joins its pod history.
+   The server enforces the guard; `--force` moves a live session only with
+   the operator token.
 2. **Working tree** at the session's original path:
    - no repo there: clone `origin`, then check out the checkpoint's branch at
      its `HEAD`;
@@ -154,7 +158,8 @@ Both go through the `object_store` crate, so there is one code path.
 | `POST /v1/sessions/{id}/checkpoint` | upload a git checkpoint |
 | `GET /v1/sessions` | `?status=crashed&repo=…&q=…&limit=50` |
 | `GET /v1/sessions/{id}` | details, checkpoint history, transcript tail |
-| `POST /v1/sessions/{id}/restore` | hydrate a target pod; returns the resume command |
+| `POST /v1/sessions/{id}/claim` | the restoring pod takes the session over (`409` while live elsewhere) |
+| `POST /v1/sessions/{id}/restore` | not served: `csess restore` runs on the target pod |
 
 ## Authentication
 
@@ -164,6 +169,17 @@ Every `/v1` call carries a bearer token, one of two kinds:
 |---|---|---|
 | a worker pod | its own projected ServiceAccount token, audience `cluster-sessions`, at `/var/run/secrets/herdr/cluster-sessions/token` (`CLUSTER_SESSIONS_TOKEN_FILE`; re-read on every request, the kubelet rotates it) | act as that pod only |
 | the operator | the shared `CLUSTER_SESSIONS_TOKEN` (humans, scripts, via `kubectl port-forward` or `exec` into the control pod) | everything |
+
+**Ownership.** A session belongs to the pod that created it, and moves only
+when another pod restores it (the claim above). A pod may:
+
+- write (chunks, folder files, checkpoints) only to sessions it owns; anything
+  else is `403` (the agent then stops backing that copy up);
+- list and read its own sessions, plus crashed and archived ones (which any
+  pod may restore); others look missing (`404`). `csess ls` in a pod shows
+  exactly that. The operator token sees and writes everything.
+
+Detail reads take full session UUIDs.
 
 The server checks a pod token with a `TokenReview`: authenticated, for
 audience `cluster-sessions`, as `system:serviceaccount:herdr:herdr-worker`

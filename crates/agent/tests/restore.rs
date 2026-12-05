@@ -23,6 +23,9 @@ async fn start_server() -> (String, Arc<AppState>) {
     );
     // The test remotes are bare repos on disk.
     state.allow_local_remotes = true;
+    state.verifier = Some(Arc::new(
+        cluster_sessions_server::auth::StaticVerifier::new([("tok-w0", "w0"), ("tok-w1", "w1")]),
+    ));
     let state = Arc::new(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -455,4 +458,27 @@ async fn restoring_twice_keeps_the_first_transcript() {
         again.steps
     );
     assert_eq!(again.recovery, None);
+}
+
+#[tokio::test]
+async fn a_pod_restore_takes_the_session_over_but_never_from_a_live_pod() {
+    let w = world(false).await;
+    std::fs::remove_dir_all(&w.work).unwrap();
+    // Pod w1, with its own token, can't even see a session live on w0.
+    let mut pod = client(&w);
+    pod.token = Some("tok-w1".into());
+    let err = restore_into(&pod, ID, "w1", w.new_cfg.clone(), opts(&w, false), true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not found"), "{err}");
+    assert!(!w.work.exists());
+
+    crash_old_pod(&w);
+    restore_into(&pod, ID, "w1", w.new_cfg.clone(), opts(&w, false), false)
+        .await
+        .unwrap();
+    let owner = w.state.catalog.lock().unwrap().owner(ID).unwrap();
+    assert_eq!(owner.as_deref(), Some("w1"));
+    let history = w.state.catalog.lock().unwrap().pod_history(ID).unwrap();
+    assert_eq!(history, ["w0", "w1"]);
 }

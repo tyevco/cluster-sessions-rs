@@ -88,6 +88,9 @@ struct FileState {
     bytes_mode: bool,
     /// Modification time when it was last fully backed up (bytes mode).
     synced_mtime: Option<std::time::SystemTime>,
+    /// The session belongs to another pod (it was restored there): left
+    /// alone until the next handshake.
+    foreign: bool,
 }
 
 impl FileState {
@@ -102,6 +105,7 @@ impl FileState {
             file: None,
             bytes_mode: false,
             synced_mtime: None,
+            foreign: false,
         }
     }
 }
@@ -240,7 +244,7 @@ impl Tailer {
             return Ok(());
         };
         let mut result = self.upload_pending(path, &mut state).await;
-        if result.is_ok() && state.file.is_none() {
+        if result.is_ok() && state.file.is_none() && !state.foreign {
             result = self.checkpoint(&mut state, false).await.map(|_| ());
         }
         self.files.insert(path.to_owned(), state);
@@ -320,6 +324,10 @@ impl Tailer {
             }
             // The server hasn't seen a chunk of this session yet; try later.
             StatusCode::NOT_FOUND => Ok(false),
+            StatusCode::FORBIDDEN => {
+                state.foreign = true;
+                Ok(false)
+            }
             s => {
                 let text = resp.text().await.unwrap_or_default();
                 anyhow::bail!("checkpoint upload failed: {s}: {text}")
@@ -339,6 +347,9 @@ impl Tailer {
     }
 
     async fn upload_pending(&self, path: &Path, state: &mut FileState) -> anyhow::Result<()> {
+        if state.foreign {
+            return Ok(());
+        }
         for _ in 0..MAX_UPLOADS_PER_SYNC {
             let meta = match std::fs::metadata(path) {
                 Ok(m) => m,
@@ -371,6 +382,11 @@ impl Tailer {
 
             match self.upload(state, &chunk).await? {
                 Upload::Later => return Ok(()),
+                Upload::Foreign(why) => {
+                    tracing::info!(session = %state.session_id, file = ?state.file, %why, "not this pod's session; no longer backing it up from here");
+                    state.foreign = true;
+                    return Ok(());
+                }
                 Upload::Acked(offset) if state.file.is_some() => state.offset = offset,
                 Upload::Acked(offset) => {
                     state.offset = offset;
@@ -428,6 +444,8 @@ impl Tailer {
             // A folder file before the session's transcript reached the
             // server: the next sync tries again.
             StatusCode::NOT_FOUND if state.file.is_some() => Ok(Upload::Later),
+            // Owned by another pod (restored there).
+            StatusCode::FORBIDDEN => Ok(Upload::Foreign(resp.text().await.unwrap_or_default())),
             s => {
                 let text = resp.text().await.unwrap_or_default();
                 anyhow::bail!("chunk upload failed: {s}: {text}")
@@ -516,6 +534,7 @@ enum Upload {
     Acked(BackupOffset),
     Conflict(BackupOffset),
     Later,
+    Foreign(String),
 }
 
 pub fn modified_within(path: &Path, window: Duration) -> bool {

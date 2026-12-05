@@ -21,6 +21,22 @@ pub enum CatalogError {
     Sqlite(#[from] rusqlite::Error),
     #[error("chunk does not continue the backup; server is at {0:?}")]
     Conflict(BackupOffset),
+    /// The session belongs to another pod.
+    #[error("session belongs to pod {0}")]
+    NotOwner(String),
+}
+
+/// What [`Catalog::claim`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    /// The pod owns it now (or already did).
+    Claimed,
+    /// Still live on its owner: not moved.
+    LiveElsewhere {
+        pod: String,
+        status: SessionStatus,
+    },
+    NotFound,
 }
 
 pub type Result<T, E = CatalogError> = std::result::Result<T, E>;
@@ -255,18 +271,29 @@ impl Catalog {
     /// Re-checks placement inside the transaction.
     pub fn commit_chunk(&mut self, c: &ChunkCommit<'_>) -> Result<BackupOffset> {
         let tx = self.conn.transaction()?;
-        let current = tx
+        let row = tx
             .query_row(
-                "SELECT generation, acked_offset FROM sessions WHERE session_id = ?1",
+                "SELECT generation, acked_offset, pod_name FROM sessions WHERE session_id = ?1",
                 [c.session_id],
                 |r| {
-                    Ok(BackupOffset {
-                        generation: r.get(0)?,
-                        acked_offset: r.get(1)?,
-                    })
+                    Ok((
+                        BackupOffset {
+                            generation: r.get(0)?,
+                            acked_offset: r.get(1)?,
+                        },
+                        r.get::<_, String>(2)?,
+                    ))
                 },
             )
             .optional()?;
+        // Only the pod that owns a session writes to it; ownership moves
+        // only through `claim`.
+        if let Some((_, owner)) = &row
+            && owner != c.pod_name
+        {
+            return Err(CatalogError::NotOwner(owner.clone()));
+        }
+        let current = row.map(|(o, _)| o);
         match place_chunk(current, c.generation, c.offset_start, c.offset_end) {
             Placement::Append => {}
             Placement::Duplicate(o) => return Ok(o),
@@ -282,7 +309,6 @@ impl Catalog {
                  created_at, last_active_at)
              VALUES (?1, ?2, ?3, COALESCE(?4, ''), ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?13, ?14)
              ON CONFLICT(session_id) DO UPDATE SET
-                 pod_name = excluded.pod_name,
                  node_name = COALESCE(excluded.node_name, node_name),
                  cwd = COALESCE(?4, cwd),
                  encoded_cwd = excluded.encoded_cwd,
@@ -329,6 +355,60 @@ impl Catalog {
         })
     }
 
+    /// The pod that owns a session.
+    pub fn owner(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT pod_name FROM sessions WHERE session_id = ?1",
+                [session_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Moves a session to `pod` (a restore there), unless it is still live
+    /// (active or idle) on another pod and not `force`d. The new owner gets
+    /// it idle, until its transcript grows there.
+    pub fn claim(
+        &mut self,
+        session_id: &str,
+        pod: &str,
+        force: bool,
+        now: DateTime<Utc>,
+    ) -> Result<Claim> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT pod_name, status FROM sessions WHERE session_id = ?1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((owner, status)) = row else {
+            return Ok(Claim::NotFound);
+        };
+        if owner == pod {
+            return Ok(Claim::Claimed);
+        }
+        let status: SessionStatus = status.parse().unwrap_or(SessionStatus::Active);
+        if matches!(status, SessionStatus::Active | SessionStatus::Idle) && !force {
+            return Ok(Claim::LiveElsewhere { pod: owner, status });
+        }
+        let now = now.to_rfc3339();
+        tx.execute(
+            "UPDATE sessions SET pod_name = ?2, node_name = NULL, status = 'idle', last_active_at = ?3
+             WHERE session_id = ?1",
+            params![session_id, pod, now],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO pod_history (session_id, pod_name, first_seen) VALUES (?1, ?2, ?3)",
+            params![session_id, pod, now],
+        )?;
+        tx.commit()?;
+        Ok(Claim::Claimed)
+    }
+
     pub fn get(&self, session_id: &str) -> Result<Option<SessionRecord>> {
         Ok(self
             .conn
@@ -340,7 +420,9 @@ impl Catalog {
             .optional()?)
     }
 
-    pub fn query(&self, q: &SessionQuery) -> Result<Vec<SessionRecord>> {
+    /// Sessions matching `q`. With `visible_to`, only those that pod may
+    /// see: its own, and crashed or archived ones (restorable anywhere).
+    pub fn query(&self, q: &SessionQuery, visible_to: Option<&str>) -> Result<Vec<SessionRecord>> {
         let mut sql = format!("SELECT {RECORD_COLUMNS} FROM sessions WHERE 1=1");
         let mut args: Vec<String> = Vec::new();
         // Adds an argument and returns its `?N` placeholder.
@@ -348,6 +430,12 @@ impl Catalog {
             args.push(v);
             format!("?{}", args.len())
         };
+        if let Some(pod) = visible_to {
+            sql += &format!(
+                " AND (pod_name = {} OR status IN ('crashed', 'archived'))",
+                arg(pod.into())
+            );
+        }
         if let Some(s) = q.status {
             sql += &format!(" AND status = {}", arg(s.as_str().into()));
         }
@@ -985,11 +1073,39 @@ mod tests {
             messages_added: 3,
             ..Default::default()
         };
+        // Another pod may not write to it, appending or with a new generation.
+        assert!(matches!(
+            commit(&mut cat, "p1", 0, 10, 25, &second),
+            Err(CatalogError::NotOwner(o)) if o == "p0"
+        ));
+        assert!(matches!(
+            commit(&mut cat, "p1", 1, 0, 25, &second),
+            Err(CatalogError::NotOwner(_))
+        ));
+        // Live on p0: p1 can't claim it, unless forced.
+        assert!(matches!(
+            cat.claim("s", "p1", false, Utc::now()).unwrap(),
+            Claim::LiveElsewhere { pod, .. } if pod == "p0"
+        ));
+        cat.mark_pod_crashed("p0").unwrap();
+        assert_eq!(
+            cat.claim("s", "p1", false, Utc::now()).unwrap(),
+            Claim::Claimed
+        );
+        assert_eq!(cat.get("s").unwrap().unwrap().status, SessionStatus::Idle);
+        assert!(matches!(
+            commit(&mut cat, "p0", 0, 10, 25, &second),
+            Err(CatalogError::NotOwner(o)) if o == "p1"
+        ));
         commit(&mut cat, "p1", 0, 10, 25, &second).unwrap();
         assert!(matches!(
             commit(&mut cat, "p1", 0, 30, 40, &second),
             Err(CatalogError::Conflict(o)) if o == off(0, 25)
         ));
+        assert_eq!(
+            cat.claim("nope", "p1", false, Utc::now()).unwrap(),
+            Claim::NotFound
+        );
 
         let r = cat.get("s").unwrap().unwrap();
         assert_eq!(r.cwd, "/w/app");
@@ -1167,7 +1283,42 @@ mod tests {
             repo: Some("oxide-route".into()),
             ..Default::default()
         };
-        assert_eq!(cat.query(&q).unwrap().len(), 1);
+        assert_eq!(cat.query(&q, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_pod_sees_its_own_sessions_and_restorable_ones() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        let m = SessionMetaUpdate::default();
+        for (id, pod) in [("a", "p0"), ("b", "p1"), ("c", "p1")] {
+            cat.commit_chunk(&ChunkCommit {
+                session_id: id,
+                pod_name: pod,
+                node_name: None,
+                encoded_cwd: "-w",
+                generation: 0,
+                offset_start: 0,
+                offset_end: 1,
+                blob_key: id,
+                meta: &m,
+                now: Utc::now(),
+            })
+            .unwrap();
+        }
+        let ids = |cat: &Catalog, pod| {
+            let mut v: Vec<String> = cat
+                .query(&SessionQuery::default(), pod)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.session_id)
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(&cat, Some("p0")), ["a"]);
+        assert_eq!(ids(&cat, None), ["a", "b", "c"]);
+        cat.mark_pod_crashed("p1").unwrap();
+        assert_eq!(ids(&cat, Some("p0")), ["a", "b", "c"]);
     }
 
     #[test]
@@ -1199,7 +1350,7 @@ mod tests {
         };
         commit(&mut cat, "p0", 0, 0, 10, &meta).unwrap();
 
-        let q = |q: SessionQuery| cat.query(&q).unwrap().len();
+        let q = |q: SessionQuery| cat.query(&q, None).unwrap().len();
         assert_eq!(q(SessionQuery::default()), 1);
         assert_eq!(
             q(SessionQuery {
@@ -1243,10 +1394,13 @@ mod tests {
             1
         );
         assert_eq!(
-            cat.query(&SessionQuery {
-                status: Some(SessionStatus::Idle),
-                ..Default::default()
-            })
+            cat.query(
+                &SessionQuery {
+                    status: Some(SessionStatus::Idle),
+                    ..Default::default()
+                },
+                None
+            )
             .unwrap()
             .len(),
             1
@@ -1254,11 +1408,14 @@ mod tests {
         assert_eq!(cat.mark_pod_crashed("p0").unwrap(), 1);
         assert!(cat.live_pods().unwrap().is_empty());
         assert_eq!(
-            cat.query(&SessionQuery {
-                status: Some(SessionStatus::Crashed),
-                pod: Some("p0".into()),
-                ..Default::default()
-            })
+            cat.query(
+                &SessionQuery {
+                    status: Some(SessionStatus::Crashed),
+                    pod: Some("p0".into()),
+                    ..Default::default()
+                },
+                None
+            )
             .unwrap()
             .len(),
             1
