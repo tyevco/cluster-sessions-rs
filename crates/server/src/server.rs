@@ -1,10 +1,13 @@
-//! The HTTP API. Every `/v1` route needs the bearer token; `/healthz` does not.
+//! The HTTP API. Every `/v1` route needs a bearer token: the operator's, or
+//! a worker pod's own (see [`crate::auth`]); `/healthz` does not. A pod
+//! token's pod name is the caller's identity: a pod name in a body or header
+//! that differs from it is refused (`403`).
 //! Routes not built yet answer `501 Not Implemented`.
 
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -25,6 +28,7 @@ use cluster_sessions_proto::{
 use object_store::{ObjectStoreExt, PutPayload};
 use sha2::{Digest, Sha256};
 
+use crate::auth::{Caller, TokenVerifier};
 use crate::blob_store::{CheckpointPart, Store, checkpoint_key, chunk_key, file_chunk_key};
 use crate::catalog::{Catalog, CatalogError, CheckpointBlobs, ChunkCommit, Placement, place_chunk};
 
@@ -49,6 +53,11 @@ pub struct AppState {
     pub liveness: crate::watcher::Liveness,
     /// Accept checkpoints whose remote is a local path (tests only).
     pub allow_local_remotes: bool,
+    /// Checks worker pods' tokens; `None` (`--auth shared`): only the
+    /// operator token is accepted.
+    pub verifier: Option<Arc<dyn TokenVerifier>>,
+    /// The worker pods that exist, for refusing a token of a pod that is gone.
+    pub worker_pods: crate::watcher::WorkerPods,
 }
 
 impl AppState {
@@ -60,6 +69,8 @@ impl AppState {
             upload_lock: tokio::sync::Mutex::new(()),
             liveness: Default::default(),
             allow_local_remotes: false,
+            verifier: None,
+            worker_pods: Default::default(),
         }
     }
 
@@ -110,6 +121,8 @@ pub enum ApiError {
     BadRequest(String),
     #[error("not found")]
     NotFound,
+    #[error("{0}")]
+    Forbidden(String),
     #[error("conflict")]
     Conflict(ChunkAck),
     #[error(transparent)]
@@ -136,6 +149,7 @@ impl IntoResponse for ApiError {
         match self {
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m).into_response(),
             Self::NotFound => StatusCode::NOT_FOUND.into_response(),
+            Self::Forbidden(m) => (StatusCode::FORBIDDEN, m).into_response(),
             Self::Conflict(ack) => (StatusCode::CONFLICT, Json(ack)).into_response(),
             Self::Internal(e) => {
                 tracing::error!(error = %e, "request failed");
@@ -151,20 +165,39 @@ fn bad(msg: impl Into<String>) -> ApiError {
     ApiError::BadRequest(msg.into())
 }
 
-async fn heartbeat(State(state): State<Arc<AppState>>, Json(hb): Json<Heartbeat>) -> StatusCode {
-    state.liveness.beat(&hb.pod_name);
-    StatusCode::NO_CONTENT
+/// The pod a request acts for: a pod caller's own name (a different
+/// `claimed` one is refused); for the operator, `claimed` as given.
+fn acting_pod(caller: &Caller, claimed: &str) -> ApiResult<String> {
+    match caller {
+        Caller::Pod(p) if p != claimed => Err(ApiError::Forbidden(format!(
+            "this token is pod {p}'s, not {claimed}'s"
+        ))),
+        Caller::Pod(p) => Ok(p.clone()),
+        Caller::Operator => Ok(claimed.to_owned()),
+    }
+}
+
+async fn heartbeat(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Json(hb): Json<Heartbeat>,
+) -> ApiResult<StatusCode> {
+    let pod = acting_pod(&caller, &hb.pod_name)?;
+    state.liveness.beat(&pod);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn handshake(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Json(req): Json<HandshakeRequest>,
 ) -> ApiResult<Json<HandshakeResponse>> {
-    state.liveness.beat(&req.pod_name);
+    let pod = acting_pod(&caller, &req.pod_name)?;
+    state.liveness.beat(&pod);
     let offsets = state
         .catalog()
         .offsets(req.sessions.iter().map(|s| s.session_id.as_str()))?;
-    tracing::info!(pod = %req.pod_name, local = req.sessions.len(), known = offsets.len(), "handshake");
+    tracing::info!(%pod, local = req.sessions.len(), known = offsets.len(), "handshake");
     Ok(Json(HandshakeResponse { offsets }))
 }
 
@@ -264,6 +297,7 @@ fn verify_chunk(body: &[u8], h: &ChunkHeaders) -> ApiResult<Vec<u8>> {
 
 async fn upload_chunk(
     State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Path(session_id): Path<String>,
     hdrs: HeaderMap,
     body: Bytes,
@@ -271,7 +305,8 @@ async fn upload_chunk(
     if !is_uuid(&session_id) {
         return Err(bad("session id is not a UUID"));
     }
-    let h = chunk_headers(&hdrs)?;
+    let mut h = chunk_headers(&hdrs)?;
+    h.pod = acting_pod(&caller, &h.pod)?;
     let plain = verify_chunk(&body, &h)?;
     if let Some(path) = &h.file {
         return upload_file_chunk(&state, &session_id, path, &h, body).await;
@@ -610,20 +645,51 @@ async fn session_detail(
 
 async fn require_token(
     State(state): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, Response> {
     let presented = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    match presented {
-        Some(t) if constant_time_eq(t.as_bytes(), state.token.as_bytes()) => {
-            Ok(next.run(req).await)
-        }
-        _ => Err(StatusCode::UNAUTHORIZED),
-    }
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let caller = match presented {
+        Some(t) if constant_time_eq(t.as_bytes(), state.token.as_bytes()) => Caller::Operator,
+        Some(t) => match &state.verifier {
+            None => return Err(StatusCode::UNAUTHORIZED.into_response()),
+            Some(v) => match v.verify(&t).await {
+                Ok(Some(pod)) => {
+                    use crate::watcher::PodCheck;
+                    match state.worker_pods.check(&pod) {
+                        PodCheck::Known => Caller::Pod(pod),
+                        PodCheck::Unknown => {
+                            return Err((
+                                StatusCode::FORBIDDEN,
+                                format!("{pod} is not a running worker pod"),
+                            )
+                                .into_response());
+                        }
+                        PodCheck::NotReady => {
+                            return Err((
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "worker pod list not loaded yet",
+                            )
+                                .into_response());
+                        }
+                    }
+                }
+                Ok(None) => return Err(StatusCode::UNAUTHORIZED.into_response()),
+                Err(e) => {
+                    tracing::warn!("token review failed: {e:#}");
+                    return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+                }
+            },
+        },
+        None => return Err(StatusCode::UNAUTHORIZED.into_response()),
+    };
+    req.extensions_mut().insert(caller);
+    Ok(next.run(req).await)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -644,11 +710,39 @@ mod tests {
     const ID: &str = "5e51b833-aa91-465a-a4f3-acba8026b5ba";
 
     fn app() -> Router {
-        router(Arc::new(AppState::new(
+        router(state())
+    }
+
+    /// Operator token `secret`; pod tokens `tok-w0`, `tok-w1`.
+    fn state() -> Arc<AppState> {
+        let mut st = AppState::new(
             "secret".into(),
             Catalog::open_in_memory().unwrap(),
             Arc::new(InMemory::new()),
-        )))
+        );
+        st.verifier = Some(Arc::new(crate::auth::StaticVerifier::new([
+            ("tok-w0", "herdr-worker-0"),
+            ("tok-w1", "herdr-worker-1"),
+        ])));
+        Arc::new(st)
+    }
+
+    fn as_pod(mut req: axum::http::Request<Body>, token: &str) -> axum::http::Request<Body> {
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        req
+    }
+
+    fn heartbeat_req(token: &str, pod: &str) -> axum::http::Request<Body> {
+        axum::http::Request::post("/v1/heartbeat")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"pod_name":"{pod}","node_name":null}}"#
+            )))
+            .unwrap()
     }
 
     fn authed(b: axum::http::request::Builder) -> axum::http::request::Builder {
@@ -702,6 +796,59 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(send(&app, good).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_pod_token_is_that_pod_and_no_other() {
+        let app = app();
+        assert_eq!(
+            send(&app, heartbeat_req("tok-w0", "herdr-worker-0"))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        // Claiming another pod's name: refused.
+        assert_eq!(
+            send(&app, heartbeat_req("tok-w0", "herdr-worker-1"))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(&app, heartbeat_req("forged", "herdr-worker-0"))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        // The operator may act for any pod.
+        assert_eq!(
+            send(&app, heartbeat_req("secret", "herdr-worker-1"))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        // A chunk's pod header must be the caller's too.
+        let line = b"{\"type\":\"user\"}\n";
+        let (st, _) = send(&app, as_pod(chunk_req(0, 0, line), "tok-w1")).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = send(&app, as_pod(chunk_req(0, 0, line), "tok-w0")).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn tokens_of_pods_that_are_gone_are_refused() {
+        let st = state();
+        // Not listed by the pod watcher (enforced with Kubernetes).
+        let mut st = Arc::try_unwrap(st).ok().unwrap();
+        st.worker_pods = crate::watcher::WorkerPods::enforced();
+        let app = router(Arc::new(st));
+        assert_eq!(
+            send(&app, heartbeat_req("tok-w0", "herdr-worker-0"))
+                .await
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no pod list yet"
+        );
     }
 
     #[tokio::test]

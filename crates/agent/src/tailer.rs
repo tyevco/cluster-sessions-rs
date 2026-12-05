@@ -36,6 +36,9 @@ pub struct TailerConfig {
     /// Server base URL, e.g. `http://cluster-sessions-server:9499`.
     pub server: String,
     pub token: Option<String>,
+    /// A file holding the token (a projected ServiceAccount token), re-read
+    /// on every request; wins over `token`.
+    pub token_file: Option<PathBuf>,
     pub pod_name: String,
     pub node_name: Option<String>,
     /// Claude Code's config dir (holds `projects/`).
@@ -54,6 +57,7 @@ impl TailerConfig {
         Self {
             server,
             token: None,
+            token_file: None,
             pod_name,
             node_name: None,
             config_dir,
@@ -157,11 +161,12 @@ impl Tailer {
         format!("{}/v1{path}", self.cfg.server.trim_end_matches('/'))
     }
 
-    fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.cfg.token {
-            Some(t) => req.bearer_auth(t),
-            None => req,
-        }
+    fn authed(&self, req: reqwest::RequestBuilder) -> anyhow::Result<reqwest::RequestBuilder> {
+        crate::authorize(
+            req,
+            self.cfg.token.as_deref(),
+            self.cfg.token_file.as_deref(),
+        )
     }
 
     /// The committed position of a transcript, if it is being tracked.
@@ -178,7 +183,7 @@ impl Tailer {
             sessions: found.iter().map(|f| f.transcript.clone()).collect(),
         };
         let resp: HandshakeResponse = self
-            .authed(self.http.post(self.url("/sessions/handshake")).json(&req))
+            .authed(self.http.post(self.url("/sessions/handshake")).json(&req))?
             .send()
             .await?
             .error_for_status()?
@@ -303,7 +308,7 @@ impl Tailer {
         }
         let url = self.url(&format!("/sessions/{}/checkpoint", state.session_id));
         let resp = self
-            .authed(self.http.post(url).multipart(form))
+            .authed(self.http.post(url).multipart(form))?
             .send()
             .await?;
         match resp.status() {
@@ -416,7 +421,7 @@ impl Tailer {
         if let Some(node) = &self.cfg.node_name {
             req = req.header(headers::NODE, node);
         }
-        let resp = self.authed(req).send().await?;
+        let resp = self.authed(req)?.send().await?;
         match resp.status() {
             s if s.is_success() => Ok(Upload::Acked(resp.json::<ChunkAck>().await?.offset)),
             StatusCode::CONFLICT => Ok(Upload::Conflict(resp.json::<ChunkAck>().await?.offset)),
@@ -455,6 +460,7 @@ impl Tailer {
             self.http.clone(),
             self.url("/heartbeat"),
             self.cfg.token.clone(),
+            self.cfg.token_file.clone(),
             Heartbeat {
                 pod_name: self.cfg.pod_name.clone(),
                 node_name: self.cfg.node_name.clone(),
@@ -553,6 +559,7 @@ async fn heartbeats(
     http: reqwest::Client,
     url: String,
     token: Option<String>,
+    token_file: Option<PathBuf>,
     hb: Heartbeat,
     every: Duration,
 ) {
@@ -560,13 +567,17 @@ async fn heartbeats(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let mut req = http
+        let req = http
             .post(&url)
             .json(&hb)
             .timeout(every.max(Duration::from_secs(2)));
-        if let Some(t) = &token {
-            req = req.bearer_auth(t);
-        }
+        let req = match crate::authorize(req, token.as_deref(), token_file.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "heartbeat: no token");
+                continue;
+            }
+        };
         if let Err(e) = req.send().await.and_then(|r| r.error_for_status()) {
             tracing::debug!(error = %e, "heartbeat failed");
         }

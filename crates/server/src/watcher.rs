@@ -13,7 +13,7 @@
 //! The sweeper also marks active sessions idle once they have had no writes
 //! for `idle_after`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,78 @@ impl Liveness {
             .get(pod)
             .copied()
             .unwrap_or(self.started)
+    }
+}
+
+/// The worker pods that exist now, as the pod watcher sees them. A pod
+/// token is accepted only for one of these, when `enforced` (with
+/// Kubernetes); until the first list arrives, no pod is.
+#[derive(Default)]
+pub struct WorkerPods {
+    pub enforced: bool,
+    state: Mutex<PodSet>,
+}
+
+#[derive(Default)]
+struct PodSet {
+    /// The first full list has arrived.
+    ready: bool,
+    pods: HashSet<String>,
+    /// Pods of the relist in progress.
+    #[cfg_attr(not(feature = "k8s"), allow(dead_code))]
+    relist: HashSet<String>,
+}
+
+/// Whether a pod may be served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PodCheck {
+    Known,
+    Unknown,
+    /// No pod list yet (the watcher is starting).
+    NotReady,
+}
+
+impl WorkerPods {
+    pub fn enforced() -> Self {
+        Self {
+            enforced: true,
+            state: Default::default(),
+        }
+    }
+
+    pub fn check(&self, pod: &str) -> PodCheck {
+        if !self.enforced {
+            return PodCheck::Known;
+        }
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match (s.ready, s.pods.contains(pod)) {
+            (_, true) => PodCheck::Known,
+            (false, false) => PodCheck::NotReady,
+            (true, false) => PodCheck::Unknown,
+        }
+    }
+
+    /// Follows a watch event. A terminating pod stays known until it is
+    /// deleted, so its preStop snapshot still gets through.
+    #[cfg(feature = "k8s")]
+    pub fn observe(&self, ev: &kube::runtime::watcher::Event<k8s_openapi::api::core::v1::Pod>) {
+        use kube::runtime::watcher::Event;
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let name = |p: &k8s_openapi::api::core::v1::Pod| p.metadata.name.clone();
+        match ev {
+            Event::Apply(p) => s.pods.extend(name(p)),
+            Event::InitApply(p) => s.relist.extend(name(p)),
+            Event::Delete(p) => {
+                if let Some(n) = name(p) {
+                    s.pods.remove(&n);
+                }
+            }
+            Event::Init => s.relist.clear(),
+            Event::InitDone => {
+                s.pods = std::mem::take(&mut s.relist);
+                s.ready = true;
+            }
+        }
     }
 }
 
@@ -203,6 +275,7 @@ pub async fn watch_pods(state: Arc<AppState>, namespace: Option<String>, selecto
     while let Some(ev) = events.next().await {
         match ev {
             Ok(ev) => {
+                state.worker_pods.observe(&ev);
                 for (pod, why) in tracker.handle(ev) {
                     let n = state
                         .catalog
@@ -296,6 +369,27 @@ mod tests {
                 t.handle(Event::Delete(pod("w-1", "Running", 0))),
                 [("w-1".into(), "pod deleted")]
             );
+        }
+
+        #[test]
+        fn worker_pods_follow_the_watch() {
+            let w = WorkerPods::enforced();
+            assert_eq!(w.check("w-0"), PodCheck::NotReady);
+            w.observe(&Event::Init);
+            w.observe(&Event::InitApply(pod("w-0", "Running", 0)));
+            assert_eq!(w.check("w-0"), PodCheck::NotReady);
+            w.observe(&Event::InitDone);
+            assert_eq!(w.check("w-0"), PodCheck::Known);
+            assert_eq!(w.check("w-1"), PodCheck::Unknown);
+            w.observe(&Event::Apply(pod("w-1", "Running", 0)));
+            assert_eq!(w.check("w-1"), PodCheck::Known);
+            w.observe(&Event::Delete(pod("w-1", "Running", 0)));
+            assert_eq!(w.check("w-1"), PodCheck::Unknown);
+            // A relist drops pods that vanished meanwhile.
+            w.observe(&Event::Init);
+            w.observe(&Event::InitDone);
+            assert_eq!(w.check("w-0"), PodCheck::Unknown);
+            assert_eq!(WorkerPods::default().check("any"), PodCheck::Known);
         }
 
         #[test]
