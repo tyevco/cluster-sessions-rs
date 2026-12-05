@@ -886,6 +886,7 @@ mod tests {
                 has_dirty_patch: false,
                 created_at: t,
                 last_active_at: t,
+                owner_slug: None,
             },
             pinned_remote: Some(PinnedRemote {
                 remote: cp.repo_remote.clone(),

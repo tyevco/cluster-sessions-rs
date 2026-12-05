@@ -503,6 +503,7 @@ async fn an_ambiguous_prefix_lists_the_candidates_instead_of_guessing() {
             offset_end: 1,
             blob_key: "x",
             meta: &Default::default(),
+            owner_slug: None,
             now: chrono::Utc::now(),
         })
         .unwrap();

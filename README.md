@@ -63,8 +63,9 @@ herdr-cluster can re-run a command on another pod (`cluster.resume` with
 
 **Catalog and crash detection** (`cluster-sessions-server`)
 
-- One row per session: pod, node, `cwd`, repo, branch, `HEAD`, summary,
-  status (`Active` / `Idle` / `Crashed` / `Archived`), generation, acked offset.
+- One row per session: pod, node, owner slug, `cwd`, repo, branch, `HEAD`,
+  summary, status (`Active` / `Idle` / `Crashed` / `Archived`), generation,
+  acked offset.
 - A pod watcher marks a pod's live sessions `Crashed` when the pod fails,
   is deleted or terminating, or a container restarts (OOMKilled, Error). A
   heartbeat sweep does the same after 20 s of silence (agents beat every 5 s,
@@ -92,7 +93,8 @@ hc run --on k3s --label herdr-cluster/on=<pod> csess restore <id> --launch
 see, and a prefix matching more than one is refused with the candidates.
 
 1. **Guard and claim:** refuses a session still active or idle on another
-   pod (two copies would diverge). Otherwise the restoring pod claims it
+   pod (two copies would diverge), and one of another owner (it looks
+   missing; see Ownership below). Otherwise the restoring pod claims it
    (`POST /v1/sessions/{id}/claim`): it becomes the session's owner, the
    only pod that may write to it from then on, and joins its pod history.
    The server enforces the guard; `--force` moves a live session only with
@@ -200,9 +202,21 @@ when another pod restores it (the claim above). A pod may:
 
 - write (chunks, folder files, checkpoints) only to sessions it owns; anything
   else is `403` (the agent then stops backing that copy up);
-- list and read its own sessions, plus crashed and archived ones (which any
-  pod may restore); others look missing (`404`). `csess ls` in a pod shows
-  exactly that. The operator token sees and writes everything.
+- list and read its own sessions, plus crashed and archived ones **of its
+  owner** (which any pod of that owner may restore and claim); others look
+  missing (`404`). `csess ls` in a pod shows exactly that. The operator
+  token sees, claims and writes everything.
+
+**Owners.** Each teammate's worker pods carry the label
+`herdr.dev/owner-slug: <slug>` (from their own StatefulSet). The pod watcher
+reads it, and a session records the owner slug of the pod that created it
+(`owner_slug` in the catalog and in `GET /v1/sessions`). A pod without the
+label, or with it empty, is unowned and its sessions have no owner; an
+unowned pod sees only unowned crashed/archived sessions. A restore moves a
+session's pod, never its owner (an operator may move it to any pod; it stays
+the original owner's). Sessions from before owners existed have none, and
+adopt the owner of the pod they live on at its next write; until then they
+stay visible to that pod (its own) and to unowned pods.
 
 Detail reads take full session UUIDs.
 

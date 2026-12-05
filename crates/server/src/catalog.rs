@@ -39,6 +39,14 @@ pub enum Claim {
     NotFound,
 }
 
+/// A worker pod looking at sessions it doesn't own: its name and owner
+/// slug (`None`: an unowned pod).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PodView<'a> {
+    pub pod: &'a str,
+    pub owner_slug: Option<&'a str>,
+}
+
 pub type Result<T, E = CatalogError> = std::result::Result<T, E>;
 
 /// What to do with an uploaded chunk, given the server's position.
@@ -97,6 +105,9 @@ pub struct ChunkCommit<'a> {
     pub offset_end: u64,
     pub blob_key: &'a str,
     pub meta: &'a SessionMetaUpdate,
+    /// The writing pod's owner slug: a new session records it, and a
+    /// session without one (created before owners existed) adopts it.
+    pub owner_slug: Option<&'a str>,
     pub now: DateTime<Utc>,
 }
 
@@ -186,6 +197,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // to keep (`pinned` says there was a first checkpoint).
     ("sessions", "pinned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "pinned_remote", "TEXT"),
+    // The owner slug of the pod that created the session (`NULL`: an
+    // unowned pod, or a session from before owners existed).
+    ("sessions", "owner_slug", "TEXT"),
 ];
 
 /// A checkpoint retention drops: session, taken_at, and its blob keys.
@@ -207,7 +221,7 @@ pub struct CheckpointBlobs {
 
 const RECORD_COLUMNS: &str = "session_id, pod_name, node_name, cwd, encoded_cwd, repo_remote, \
     branch, head_commit, COALESCE(title, first_prompt), model, message_count, status, \
-    generation, acked_offset, has_dirty_patch, created_at, last_active_at";
+    generation, acked_offset, has_dirty_patch, created_at, last_active_at, owner_slug";
 
 impl Catalog {
     pub fn open(path: &Path) -> Result<Self> {
@@ -315,9 +329,10 @@ impl Catalog {
         tx.execute(
             "INSERT INTO sessions (session_id, pod_name, node_name, cwd, encoded_cwd, branch,
                  title, first_prompt, model, message_count, status, generation, acked_offset,
-                 created_at, last_active_at)
-             VALUES (?1, ?2, ?3, COALESCE(?4, ''), ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?13, ?14)
+                 created_at, last_active_at, owner_slug)
+             VALUES (?1, ?2, ?3, COALESCE(?4, ''), ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(session_id) DO UPDATE SET
+                 owner_slug = COALESCE(owner_slug, excluded.owner_slug),
                  node_name = COALESCE(excluded.node_name, node_name),
                  cwd = COALESCE(?4, cwd),
                  encoded_cwd = excluded.encoded_cwd,
@@ -346,6 +361,7 @@ impl Catalog {
                 c.offset_end,
                 now,
                 active,
+                c.owner_slug,
             ],
         )?;
         tx.execute(
@@ -397,26 +413,37 @@ impl Catalog {
     /// Moves a session to `pod` (a restore there), unless it is still live
     /// (active or idle) on another pod and not `force`d. The new owner gets
     /// it idle, until its transcript grows there.
+    ///
+    /// `by`: a pod claiming for itself may take over only sessions with its
+    /// own owner slug (an unowned pod: only unowned ones); others look
+    /// missing. `None` (the operator): any session. The session keeps its
+    /// owner slug either way.
     pub fn claim(
         &mut self,
         session_id: &str,
         pod: &str,
+        by: Option<PodView<'_>>,
         force: bool,
         now: DateTime<Utc>,
     ) -> Result<Claim> {
         let tx = self.conn.transaction()?;
-        let row: Option<(String, String)> = tx
+        let row: Option<(String, String, Option<String>)> = tx
             .query_row(
-                "SELECT pod_name, status FROM sessions WHERE session_id = ?1",
+                "SELECT pod_name, status, owner_slug FROM sessions WHERE session_id = ?1",
                 [session_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((owner, status)) = row else {
+        let Some((owner, status, owner_slug)) = row else {
             return Ok(Claim::NotFound);
         };
         if owner == pod {
             return Ok(Claim::Claimed);
+        }
+        if let Some(v) = by
+            && owner_slug.as_deref() != v.owner_slug
+        {
+            return Ok(Claim::NotFound);
         }
         let status: SessionStatus = status.parse().unwrap_or(SessionStatus::Active);
         if matches!(status, SessionStatus::Active | SessionStatus::Idle) && !force {
@@ -448,8 +475,13 @@ impl Catalog {
     }
 
     /// Sessions matching `q`. With `visible_to`, only those that pod may
-    /// see: its own, and crashed or archived ones (restorable anywhere).
-    pub fn query(&self, q: &SessionQuery, visible_to: Option<&str>) -> Result<Vec<SessionRecord>> {
+    /// see: its own, and crashed or archived ones of its owner slug
+    /// (restorable on any pod of that owner; unowned ones on unowned pods).
+    pub fn query(
+        &self,
+        q: &SessionQuery,
+        visible_to: Option<PodView<'_>>,
+    ) -> Result<Vec<SessionRecord>> {
         let mut sql = format!("SELECT {RECORD_COLUMNS} FROM sessions WHERE 1=1");
         let mut args: Vec<String> = Vec::new();
         // Adds an argument and returns its `?N` placeholder.
@@ -457,10 +489,16 @@ impl Catalog {
             args.push(v);
             format!("?{}", args.len())
         };
-        if let Some(pod) = visible_to {
+        if let Some(v) = visible_to {
+            let pod = arg(v.pod.into());
+            // `IS` matches NULL to NULL: unowned pods see unowned sessions.
+            let slug = match v.owner_slug {
+                Some(s) => arg(s.into()),
+                None => "NULL".into(),
+            };
             sql += &format!(
-                " AND (pod_name = {} OR status IN ('crashed', 'archived'))",
-                arg(pod.into())
+                " AND (pod_name = {pod} OR (status IN ('crashed', 'archived') \
+                 AND owner_slug IS {slug}))"
             );
         }
         if let Some(s) = q.status {
@@ -1046,6 +1084,7 @@ fn record_from_row(r: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         has_dirty_patch: r.get(14)?,
         created_at: time(15)?,
         last_active_at: time(16)?,
+        owner_slug: r.get(17)?,
     })
 }
 
@@ -1113,6 +1152,7 @@ mod tests {
             offset_end: end,
             blob_key: &key,
             meta,
+            owner_slug: None,
             now: Utc::now(),
         })
     }
@@ -1149,12 +1189,12 @@ mod tests {
         ));
         // Live on p0: p1 can't claim it, unless forced.
         assert!(matches!(
-            cat.claim("s", "p1", false, Utc::now()).unwrap(),
+            cat.claim("s", "p1", None, false, Utc::now()).unwrap(),
             Claim::LiveElsewhere { pod, .. } if pod == "p0"
         ));
         cat.mark_pod_crashed("p0").unwrap();
         assert_eq!(
-            cat.claim("s", "p1", false, Utc::now()).unwrap(),
+            cat.claim("s", "p1", None, false, Utc::now()).unwrap(),
             Claim::Claimed
         );
         assert_eq!(cat.get("s").unwrap().unwrap().status, SessionStatus::Idle);
@@ -1168,7 +1208,7 @@ mod tests {
             Err(CatalogError::Conflict(o)) if o == off(0, 25)
         ));
         assert_eq!(
-            cat.claim("nope", "p1", false, Utc::now()).unwrap(),
+            cat.claim("nope", "p1", None, false, Utc::now()).unwrap(),
             Claim::NotFound
         );
 
@@ -1365,39 +1405,174 @@ mod tests {
         assert_eq!(cat.query(&q, None).unwrap().len(), 1);
     }
 
+    fn add(cat: &mut Catalog, id: &str, pod: &str, owner_slug: Option<&str>) {
+        cat.commit_chunk(&ChunkCommit {
+            session_id: id,
+            pod_name: pod,
+            node_name: None,
+            encoded_cwd: "-w",
+            generation: 0,
+            offset_start: 0,
+            offset_end: 1,
+            blob_key: id,
+            meta: &SessionMetaUpdate::default(),
+            owner_slug,
+            now: Utc::now(),
+        })
+        .unwrap();
+    }
+
+    fn view<'a>(pod: &'a str, owner_slug: Option<&'a str>) -> Option<PodView<'a>> {
+        Some(PodView { pod, owner_slug })
+    }
+
+    fn ids(cat: &Catalog, v: Option<PodView<'_>>) -> Vec<String> {
+        let mut v: Vec<String> = cat
+            .query(&SessionQuery::default(), v)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.session_id)
+            .collect();
+        v.sort();
+        v
+    }
+
     #[test]
     fn a_pod_sees_its_own_sessions_and_restorable_ones() {
         let mut cat = Catalog::open_in_memory().unwrap();
-        let m = SessionMetaUpdate::default();
         for (id, pod) in [("a", "p0"), ("b", "p1"), ("c", "p1")] {
+            add(&mut cat, id, pod, None);
+        }
+        assert_eq!(ids(&cat, view("p0", None)), ["a"]);
+        assert_eq!(ids(&cat, None), ["a", "b", "c"]);
+        cat.mark_pod_crashed("p1").unwrap();
+        assert_eq!(ids(&cat, view("p0", None)), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn crashed_sessions_are_restorable_only_by_their_owner() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        add(&mut cat, "x", "alice-0", Some("alice"));
+        add(&mut cat, "y", "bob-0", Some("bob"));
+        add(&mut cat, "z", "legacy-0", None);
+        assert_eq!(
+            cat.get("x").unwrap().unwrap().owner_slug.as_deref(),
+            Some("alice")
+        );
+        for p in ["alice-0", "bob-0", "legacy-0"] {
+            cat.mark_pod_crashed(p).unwrap();
+        }
+        // Another pod of the same owner sees it; other owners and unowned
+        // pods don't, and an unowned pod sees only unowned ones.
+        assert_eq!(ids(&cat, view("alice-1", Some("alice"))), ["x"]);
+        assert_eq!(ids(&cat, view("bob-1", Some("bob"))), ["y"]);
+        assert_eq!(ids(&cat, view("legacy-1", None)), ["z"]);
+        // Its own pod still sees it, whatever its label says now.
+        assert_eq!(ids(&cat, view("bob-0", Some("carol"))), ["y"]);
+        assert_eq!(ids(&cat, None), ["x", "y", "z"]);
+
+        let by = |pod, slug| view(pod, slug);
+        assert_eq!(
+            cat.claim("x", "bob-1", by("bob-1", Some("bob")), false, Utc::now())
+                .unwrap(),
+            Claim::NotFound
+        );
+        assert_eq!(
+            cat.claim("x", "legacy-1", by("legacy-1", None), false, Utc::now())
+                .unwrap(),
+            Claim::NotFound
+        );
+        assert_eq!(
+            cat.claim(
+                "z",
+                "alice-1",
+                by("alice-1", Some("alice")),
+                false,
+                Utc::now()
+            )
+            .unwrap(),
+            Claim::NotFound
+        );
+        assert_eq!(
+            cat.claim(
+                "x",
+                "alice-1",
+                by("alice-1", Some("alice")),
+                false,
+                Utc::now()
+            )
+            .unwrap(),
+            Claim::Claimed
+        );
+        // Moving keeps the owner; the operator may move anything.
+        assert_eq!(
+            cat.get("x").unwrap().unwrap().owner_slug.as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            cat.claim("z", "alice-1", None, false, Utc::now()).unwrap(),
+            Claim::Claimed
+        );
+    }
+
+    #[test]
+    fn an_unowned_session_adopts_its_pods_owner_on_write() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        add(&mut cat, "s", "p0", None);
+        assert_eq!(cat.get("s").unwrap().unwrap().owner_slug, None);
+        let next = |cat: &mut Catalog, slug| {
+            let at = cat.offset("s").unwrap().unwrap().acked_offset;
             cat.commit_chunk(&ChunkCommit {
-                session_id: id,
-                pod_name: pod,
+                session_id: "s",
+                pod_name: "p0",
                 node_name: None,
                 encoded_cwd: "-w",
                 generation: 0,
-                offset_start: 0,
-                offset_end: 1,
-                blob_key: id,
-                meta: &m,
+                offset_start: at,
+                offset_end: at + 1,
+                blob_key: "k",
+                meta: &SessionMetaUpdate::default(),
+                owner_slug: slug,
                 now: Utc::now(),
             })
             .unwrap();
-        }
-        let ids = |cat: &Catalog, pod| {
-            let mut v: Vec<String> = cat
-                .query(&SessionQuery::default(), pod)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.session_id)
-                .collect();
-            v.sort();
-            v
         };
-        assert_eq!(ids(&cat, Some("p0")), ["a"]);
-        assert_eq!(ids(&cat, None), ["a", "b", "c"]);
-        cat.mark_pod_crashed("p1").unwrap();
-        assert_eq!(ids(&cat, Some("p0")), ["a", "b", "c"]);
+        next(&mut cat, Some("alice"));
+        assert_eq!(
+            cat.get("s").unwrap().unwrap().owner_slug.as_deref(),
+            Some("alice")
+        );
+        // Once set, never changed.
+        next(&mut cat, Some("bob"));
+        next(&mut cat, None);
+        assert_eq!(
+            cat.get("s").unwrap().unwrap().owner_slug.as_deref(),
+            Some("alice")
+        );
+    }
+
+    #[test]
+    fn the_owner_column_is_added_to_an_old_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO sessions (session_id, pod_name, encoded_cwd, status, generation,
+                     acked_offset, created_at, last_active_at)
+                 VALUES ('old', 'p0', '-w', 'crashed', 0, 1, ?1, ?1)",
+                [Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+        let cat = Catalog::open(&path).unwrap();
+        assert_eq!(cat.get("old").unwrap().unwrap().owner_slug, None);
+        assert_eq!(ids(&cat, view("p1", None)), ["old"]);
+        assert!(ids(&cat, view("p1", Some("alice"))).is_empty());
+        drop(cat);
+        // Opening again is a no-op.
+        Catalog::open(&path).unwrap();
     }
 
     #[test]

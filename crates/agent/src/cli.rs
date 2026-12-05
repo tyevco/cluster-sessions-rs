@@ -839,6 +839,7 @@ mod tests {
             has_dirty_patch: true,
             created_at: t,
             last_active_at: t,
+            owner_slug: None,
         }
     }
 
