@@ -24,6 +24,17 @@ async fn main() -> anyhow::Result<()> {
     let store = blob_store::open(&config)?;
     let state = Arc::new(AppState::new(config.token.clone(), catalog, store));
 
+    tokio::spawn(cluster_sessions_server::retention::run(
+        state.clone(),
+        cluster_sessions_server::retention::Policy {
+            keep_checkpoints: config.keep_checkpoints,
+            archive_after: (config.archive_after_days > 0)
+                .then(|| Duration::from_secs(config.archive_after_days * 86_400)),
+            delete_archived_after: (config.delete_archived_after_days > 0)
+                .then(|| Duration::from_secs(config.delete_archived_after_days * 86_400)),
+        },
+        Duration::from_secs(3600),
+    ));
     tokio::spawn(cluster_sessions_server::compaction::run(
         state.clone(),
         Duration::from_secs(600),

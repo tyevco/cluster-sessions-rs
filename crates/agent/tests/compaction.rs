@@ -143,3 +143,60 @@ async fn quiet_sessions_are_merged_into_one_object_per_stream() {
         std::fs::read(&t_path).unwrap()
     );
 }
+
+#[tokio::test]
+async fn retention_deletes_what_it_drops_from_storage() {
+    use cluster_sessions_server::retention::{Policy, round};
+    let store = Arc::new(InMemory::new());
+    let state = Arc::new(AppState::new(
+        TOKEN.into(),
+        Catalog::open_in_memory().unwrap(),
+        store.clone(),
+    ));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", l.local_addr().unwrap());
+    let app = router(state.clone());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("projects/-w");
+    std::fs::create_dir_all(&dir).unwrap();
+    let t_path = dir.join(format!("{ID}.jsonl"));
+    append(
+        &t_path,
+        "{\"type\":\"user\",\"cwd\":\"/w\"}\n{\"type\":\"user\",\"cwd\":\"/w\"}\n",
+    );
+    let mut cfg = TailerConfig::new(server.clone(), "p".into(), home.path().into());
+    cfg.token = Some(TOKEN.into());
+    cfg.max_chunk = 32;
+    let mut t = Tailer::new(cfg).unwrap();
+    t.sync_all().await.unwrap();
+    // Rewritten shorter: a new generation; the old one's chunks are dead weight.
+    std::fs::write(&t_path, b"{\"type\":\"user\",\"cwd\":\"/w\"}\n").unwrap();
+    t.sync_all().await.unwrap();
+    let before = objects(&store).await;
+
+    let keep = Policy {
+        keep_checkpoints: 20,
+        archive_after: None,
+        delete_archived_after: None,
+    };
+    let o = round(&state, keep).await.unwrap();
+    assert!(o.old_generation_blobs >= 2, "{o:?}");
+    assert_eq!(objects(&store).await, before - o.old_generation_blobs);
+    assert_eq!(
+        get(&server, &format!("/sessions/{ID}/transcript")).await,
+        std::fs::read(&t_path).unwrap()
+    );
+
+    // Crashed, archived, then deleted: nothing left anywhere.
+    state.catalog.lock().unwrap().mark_pod_crashed("p").unwrap();
+    let all = Policy {
+        keep_checkpoints: 20,
+        archive_after: Some(std::time::Duration::ZERO),
+        delete_archived_after: Some(std::time::Duration::ZERO),
+    };
+    let o = round(&state, all).await.unwrap();
+    assert_eq!((o.archived, o.deleted_sessions), (1, 1), "{o:?}");
+    assert_eq!(objects(&store).await, 0);
+}
