@@ -279,6 +279,10 @@ async fn restore(
             .args([
                 "run",
                 "--bg",
+                // `csess restore --launch` is usually itself started with
+                // `hc run`: without this the resumed agent gets SIGHUP the
+                // moment this command exits.
+                "--outlive-parent",
                 "--name",
                 &format!("resume-{}", short(&id)),
                 "--cwd",
