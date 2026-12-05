@@ -139,18 +139,27 @@ async fn an_agent_without_state_resumes_from_the_server() {
     t.sync_path(&path).await.unwrap();
     let first = t.position(&path).unwrap();
 
-    // A second agent that skipped the handshake starts at 0, gets a
+    // A restarted agent that skipped the handshake starts at 0, gets a
     // duplicate ack, and carries on from the server's position.
     append(&path, &user("/workspace/app", "two"));
-    let mut fresh = tailer(&server, "herdr-worker-1", home.path());
+    let mut fresh = tailer(&server, "herdr-worker-0", home.path());
     fresh.sync_path(&path).await.unwrap();
     let len = std::fs::metadata(&path).unwrap().len();
     assert!(first.acked_offset < len);
     assert_eq!(fresh.position(&path).unwrap().acked_offset, len);
 
+    // Another pod holding a copy may not write to it: it is told so and
+    // stops backing it up, without failing.
+    append(&path, &user("/workspace/app", "three"));
+    let mut other = tailer(&server, "herdr-worker-1", home.path());
+    other.sync_path(&path).await.unwrap();
+    other.sync_path(&path).await.unwrap();
+    assert_eq!(other.position(&path).unwrap().acked_offset, 0);
+
     let d = detail(&server).await;
-    assert_eq!(d.record.pod_name, "herdr-worker-1");
-    assert_eq!(d.pod_history, ["herdr-worker-0", "herdr-worker-1"]);
+    assert_eq!(d.record.pod_name, "herdr-worker-0");
+    assert_eq!(d.record.offset.acked_offset, len);
+    assert_eq!(d.pod_history, ["herdr-worker-0"]);
 }
 
 #[tokio::test]

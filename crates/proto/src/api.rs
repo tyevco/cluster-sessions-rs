@@ -10,9 +10,12 @@
 //! | `GET /v1/sessions/{id}` | → [`SessionDetail`] |
 //! | `GET /v1/sessions/{id}/transcript` | → the current generation, JSON Lines |
 //! | `GET /v1/sessions/{id}/checkpoint/{patch,untracked}` | → the newest checkpoint's blob (zstd) |
+//! | `POST /v1/sessions/{id}/claim` | [`ClaimRequest`] → `SessionRecord`; `409` while live elsewhere |
 //! | `POST /v1/sessions/{id}/restore` | not served: `csess restore` runs on the target pod |
 //!
-//! Every call carries `Authorization: Bearer <token>`.
+//! Every call carries `Authorization: Bearer <token>`: a worker pod's own
+//! token, or the operator's. A pod writes only the sessions it owns, and
+//! reads those plus crashed and archived ones (restorable anywhere).
 //!
 //! [`GitCheckpoint`]: crate::GitCheckpoint
 
@@ -209,6 +212,20 @@ pub struct SessionDetail {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedRemote {
     pub remote: Option<String>,
+}
+
+/// `POST /v1/sessions/{id}/claim`: a restore makes the restoring pod the
+/// session's owner (the only pod that may write to it from then on).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimRequest {
+    /// The pod taking it. A pod caller may leave it out (it is the pod its
+    /// token names); the operator must give it.
+    #[serde(default)]
+    pub pod_name: Option<String>,
+    /// Take it even while it is live elsewhere. Honoured for the operator
+    /// only.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
