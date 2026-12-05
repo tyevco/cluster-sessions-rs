@@ -410,6 +410,39 @@ impl Catalog {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Pods with active or idle sessions: the ones whose death matters.
+    pub fn live_pods(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT pod_name FROM sessions WHERE status IN ('active', 'idle')")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Marks active sessions with no writes since `cutoff` idle. Returns how many.
+    pub fn mark_idle(&self, cutoff: DateTime<Utc>) -> Result<usize> {
+        // `last_active_at` comes from transcript timestamps, so compare as
+        // instants rather than as text in whatever offset they were written.
+        let mut stmt = self
+            .conn
+            .prepare("SELECT session_id, last_active_at FROM sessions WHERE status = 'active'")?;
+        let stale: Vec<String> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(|row| {
+                let (id, at) = row.ok()?;
+                let at = DateTime::parse_from_rfc3339(&at).ok()?;
+                (at < cutoff).then_some(id)
+            })
+            .collect();
+        for id in &stale {
+            self.conn.execute(
+                "UPDATE sessions SET status = 'idle' WHERE session_id = ?1 AND status = 'active'",
+                [id],
+            )?;
+        }
+        Ok(stale.len())
+    }
+
     /// Marks every active or idle session on `pod` crashed. Returns how many.
     pub fn mark_pod_crashed(&self, pod: &str) -> Result<usize> {
         Ok(self.conn.execute(
@@ -667,7 +700,29 @@ mod tests {
             0
         );
 
+        assert_eq!(cat.live_pods().unwrap(), ["p0"]);
+        // Idle first: a long-quiet session, then its pod dies.
+        assert_eq!(
+            cat.mark_idle(Utc::now() - chrono::Duration::hours(1))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            cat.mark_idle(Utc::now() + chrono::Duration::seconds(1))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            cat.query(&SessionQuery {
+                status: Some(SessionStatus::Idle),
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+            1
+        );
         assert_eq!(cat.mark_pod_crashed("p0").unwrap(), 1);
+        assert!(cat.live_pods().unwrap().is_empty());
         assert_eq!(
             cat.query(&SessionQuery {
                 status: Some(SessionStatus::Crashed),
