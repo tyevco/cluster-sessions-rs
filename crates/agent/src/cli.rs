@@ -109,6 +109,10 @@ pub enum Command {
         /// Restore even though the session still looks live on another pod.
         #[arg(long)]
         force: bool,
+        /// Restore onto a pod of another owner; the session becomes that
+        /// owner's (operator token only).
+        #[arg(long)]
+        reassign_owner: bool,
         /// Then start `claude --resume` in a new terminal on this pod (`hc run`).
         #[arg(long)]
         launch: bool,
@@ -167,6 +171,7 @@ pub async fn run(cmd: Command, client: &ClientArgs) -> anyhow::Result<()> {
             target_pod,
             no_git_patch,
             force,
+            reassign_owner,
             launch,
         } => {
             restore(
@@ -175,6 +180,7 @@ pub async fn run(cmd: Command, client: &ClientArgs) -> anyhow::Result<()> {
                 target_pod.as_deref(),
                 no_git_patch,
                 force,
+                reassign_owner,
                 launch,
             )
             .await
@@ -240,6 +246,7 @@ async fn restore(
     target_pod: Option<&str>,
     no_git_patch: bool,
     force: bool,
+    reassign_owner: bool,
     launch: bool,
 ) -> anyhow::Result<()> {
     let here = client.pod_name().unwrap_or_default();
@@ -254,7 +261,10 @@ async fn restore(
         prefix,
         &here,
         crate::claude_config_dir()?,
-        crate::hydrator::RestoreOptions::from_env(no_git_patch),
+        crate::hydrator::RestoreOptions {
+            reassign_owner,
+            ..crate::hydrator::RestoreOptions::from_env(no_git_patch)
+        },
         force,
     )
     .await?;
@@ -332,7 +342,7 @@ pub async fn restore_into(
     // Take it over on the server first: from now on only this pod writes
     // to it. The server refuses while it is live elsewhere (`--force` is
     // honoured for the operator token only).
-    api.claim(&id, here, force).await?;
+    api.claim(&id, here, force, opts.reassign_owner).await?;
 
     let checkpoint = d.checkpoints.first().cloned();
     let want = |n: u64| checkpoint.is_some() && n > 0 && !no_git_patch;
@@ -520,14 +530,21 @@ impl Api {
         }
     }
 
-    /// Makes `pod` the session's owner (`POST /sessions/{id}/claim`).
-    async fn claim(&self, id: &str, pod: &str, force: bool) -> anyhow::Result<SessionRecord> {
+    /// Moves the session to `pod` (`POST /sessions/{id}/claim`).
+    async fn claim(
+        &self,
+        id: &str,
+        pod: &str,
+        force: bool,
+        reassign_owner: bool,
+    ) -> anyhow::Result<SessionRecord> {
         let req = self.authorize(
             self.http
                 .post(format!("{}/v1/sessions/{id}/claim", self.base))
                 .json(&cluster_sessions_proto::ClaimRequest {
                     pod_name: (!pod.is_empty()).then(|| pod.to_owned()),
                     force,
+                    reassign_owner,
                 }),
         )?;
         let resp = req.send().await?;

@@ -95,10 +95,11 @@ see, and a prefix matching more than one is refused with the candidates.
 1. **Guard and claim:** refuses a session still active or idle on another
    pod (two copies would diverge), and one of another owner (it looks
    missing; see Ownership below). Otherwise the restoring pod claims it
-   (`POST /v1/sessions/{id}/claim`): it becomes the session's owner, the
-   only pod that may write to it from then on, and joins its pod history.
-   The server enforces the guard; `--force` moves a live session only with
-   the operator token.
+   (`POST /v1/sessions/{id}/claim`): the session moves to it (its owner
+   slug does not change), it is the only pod that may write to it from then
+   on, and it joins the pod history. The server enforces the guard; `--force`
+   moves a live session, and `--reassign-owner` onto another owner's pod,
+   only with the operator token.
 2. **Working tree** at the session's original path:
    - no repo there: clone `origin`, then check out the checkpoint's branch at
      its `HEAD`;
@@ -159,6 +160,7 @@ object per stream (the transcript, each folder file). Hourly, retention:
 | `CSESS_MAX_GENERATION_BYTES` | 1 GiB | a transcript or folder-file generation; a chunk past it: `413` |
 | `CSESS_MAX_FILES_PER_SESSION` | 10,000 | folder files per session; a new one past it: `429` |
 | `CSESS_MAX_CONCURRENT_REQUESTS` | 64 | requests served at once; more wait up to 30 s, then `503` |
+| `CSESS_REQUIRE_OWNER` | false | a worker pod without an owner label gets no other pod's sessions (see Owners) |
 | (fixed) | 4 | checkpoint uploads buffered at once |
 
 Transcript and folder-file downloads stream chunk by chunk, and compaction
@@ -185,7 +187,8 @@ Both go through the `object_store` crate, so there is one code path.
 | `POST /v1/sessions/{id}/checkpoint` | upload a git checkpoint |
 | `GET /v1/sessions` | `?status=crashed&repo=…&q=…&limit=50` |
 | `GET /v1/sessions/{id}` | details, checkpoint history, transcript tail |
-| `POST /v1/sessions/{id}/claim` | the restoring pod takes the session over (`409` while live elsewhere) |
+| `POST /v1/sessions/{id}/claim` | the restoring pod takes the session over (`409` while live elsewhere, or onto another owner's pod without `reassign_owner`) |
+| `POST /v1/owners/adopt` | operator only: `{owner_slug, pod_name?}` gives sessions with no owner to that owner |
 | `POST /v1/sessions/{id}/restore` | not served: `csess restore` runs on the target pod |
 
 ## Authentication
@@ -197,11 +200,13 @@ Every `/v1` call carries a bearer token, one of two kinds:
 | a worker pod | its own projected ServiceAccount token, audience `cluster-sessions`, at `/var/run/secrets/herdr/cluster-sessions/token` (`CLUSTER_SESSIONS_TOKEN_FILE`; re-read on every request, the kubelet rotates it) | act as that pod only |
 | the operator | the shared `CLUSTER_SESSIONS_TOKEN` (humans, scripts, via `kubectl port-forward` or `exec` into the control pod) | everything |
 
-**Ownership.** A session belongs to the pod that created it, and moves only
-when another pod restores it (the claim above). A pod may:
+**Ownership.** A session is held by the pod that created it (its *pod*),
+and moves only when another pod restores it (the claim above). Its *owner*
+is the teammate, below; a pod move never changes it. A pod may:
 
-- write (chunks, folder files, checkpoints) only to sessions it owns; anything
-  else is `403` (the agent then stops backing that copy up);
+- write (chunks, folder files, checkpoints) only to sessions it holds;
+  anything else is `403` (the agent then stops backing that copy up), naming
+  the holding pod only if it is of the same owner;
 - list and read its own sessions, plus crashed and archived ones **of its
   owner** (which any pod of that owner may restore and claim); others look
   missing (`404`). `csess ls` in a pod shows exactly that. The operator
@@ -212,11 +217,25 @@ when another pod restores it (the claim above). A pod may:
 reads it, and a session records the owner slug of the pod that created it
 (`owner_slug` in the catalog and in `GET /v1/sessions`). A pod without the
 label, or with it empty, is unowned and its sessions have no owner; an
-unowned pod sees only unowned crashed/archived sessions. A restore moves a
-session's pod, never its owner (an operator may move it to any pod; it stays
-the original owner's). Sessions from before owners existed have none, and
-adopt the owner of the pod they live on at its next write; until then they
-stay visible to that pod (its own) and to unowned pods.
+unowned pod sees only unowned crashed/archived sessions, or none of them with
+`CSESS_REQUIRE_OWNER=true` (set it once every worker pod is labelled, so a
+pod whose template lost the label is refused rather than shown the history).
+
+A restore moves a session's pod, never its owner. Even the operator can't
+move a session onto a pod of another owner (or an unowned one) by mistake:
+the claim is `409` unless it says `reassign_owner` (`csess restore
+--reassign-owner`), and then the session becomes the target pod's owner's.
+
+Migrating: sessions from before owners existed have none. When the pod
+watcher sees a labelled pod, every session that pod holds with no owner
+(crashed and archived ones too) becomes its owner's; a write from a labelled
+pod does the same. Sessions on pods that are gone stay ownerless (visible to
+unowned pods, and to the operator) until the operator hands them over:
+
+```sh
+curl -H "Authorization: Bearer $CLUSTER_SESSIONS_TOKEN" -H 'content-type: application/json' \
+  -d '{"owner_slug":"<slug>"}' http://<server>:9499/v1/owners/adopt   # add "pod_name" to limit it
+```
 
 Detail reads take full session UUIDs.
 
@@ -241,6 +260,7 @@ csess ls [--crashed] [--active] [--repo NAME] [--json]
 csess inspect <session-id>          # pods, cwd, git state, offset, last 5 turns
 csess snapshot [<session-id>]       # flush now
 csess restore <session-id> [--target-pod POD] [--no-git-patch] [--launch]
+              [--force] [--reassign-owner]   # these two: operator token only
 ```
 
 ## Layout (planned)

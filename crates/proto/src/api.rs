@@ -10,12 +10,14 @@
 //! | `GET /v1/sessions/{id}` | → [`SessionDetail`] |
 //! | `GET /v1/sessions/{id}/transcript` | → the current generation, JSON Lines |
 //! | `GET /v1/sessions/{id}/checkpoint/{patch,untracked}` | → the newest checkpoint's blob (zstd) |
-//! | `POST /v1/sessions/{id}/claim` | [`ClaimRequest`] → `SessionRecord`; `409` while live elsewhere |
+//! | `POST /v1/sessions/{id}/claim` | [`ClaimRequest`] → `SessionRecord`; `409` while live elsewhere, or onto another owner's pod |
+//! | `POST /v1/owners/adopt` | [`AdoptRequest`] → [`AdoptResponse`] (operator only) |
 //! | `POST /v1/sessions/{id}/restore` | not served: `csess restore` runs on the target pod |
 //!
 //! Every call carries `Authorization: Bearer <token>`: a worker pod's own
-//! token, or the operator's. A pod writes only the sessions it owns, and
-//! reads those plus crashed and archived ones (restorable anywhere).
+//! token, or the operator's. A pod writes only the sessions it has, and
+//! reads those plus crashed and archived ones of its owner (restorable on
+//! any pod of that owner).
 //!
 //! [`GitCheckpoint`]: crate::GitCheckpoint
 
@@ -217,8 +219,9 @@ pub struct PinnedRemote {
     pub remote: Option<String>,
 }
 
-/// `POST /v1/sessions/{id}/claim`: a restore makes the restoring pod the
-/// session's owner (the only pod that may write to it from then on).
+/// `POST /v1/sessions/{id}/claim`: a restore moves the session to the
+/// restoring pod (the only pod that may write to it from then on). Its
+/// owner slug never changes, unless `reassign_owner`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimRequest {
     /// The pod taking it. A pod caller may leave it out (it is the pod its
@@ -229,6 +232,26 @@ pub struct ClaimRequest {
     /// only.
     #[serde(default)]
     pub force: bool,
+    /// Move it onto a pod of another owner (or none), and the session
+    /// becomes that owner's. Honoured for the operator only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reassign_owner: bool,
+}
+
+/// `POST /v1/owners/adopt` (operator only): sessions with no owner slug
+/// (from before owners existed) become `owner_slug`'s, whatever their status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptRequest {
+    pub owner_slug: String,
+    /// Only those this pod has. Left out: every session with no owner.
+    #[serde(default)]
+    pub pod_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptResponse {
+    /// How many sessions changed.
+    pub adopted: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

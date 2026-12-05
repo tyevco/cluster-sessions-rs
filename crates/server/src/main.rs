@@ -24,6 +24,7 @@ async fn main() -> anyhow::Result<()> {
     let store = blob_store::open(&config)?;
     let mut state = AppState::new(config.token.clone(), catalog, store);
     state.set_limits(config.limits());
+    state.require_owner = config.require_owner;
     match config.auth_mode() {
         cluster_sessions_server::config::AuthMode::Shared => {
             tracing::info!("auth: shared token only (every caller is the operator)");

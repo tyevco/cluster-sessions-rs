@@ -106,6 +106,12 @@ pub struct Config {
     /// herdr-cluster's client address, for picking restore targets and `--launch`.
     #[arg(long, env = "HERDR_CLUSTER_ADDR")]
     pub herdr_cluster_addr: Option<String>,
+
+    /// A worker pod without a `herdr.dev/owner-slug` label gets no other
+    /// pod's sessions (not even ones with no owner): a pod that lost its
+    /// label is refused rather than shown the history from before owners.
+    #[arg(long, env = "CSESS_REQUIRE_OWNER")]
+    pub require_owner: bool,
 }
 
 impl Config {

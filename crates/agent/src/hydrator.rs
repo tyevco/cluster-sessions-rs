@@ -62,6 +62,9 @@ pub struct RestoreOptions {
     pub home: Option<PathBuf>,
     /// Accept local-path remotes (tests only; never set from the CLI).
     pub allow_local_remotes: bool,
+    /// The claim may move the session onto another owner's pod, which makes
+    /// it that owner's (the operator token only).
+    pub reassign_owner: bool,
 }
 
 impl RestoreOptions {
@@ -81,6 +84,7 @@ impl RestoreOptions {
             roots,
             home: std::env::var_os("HOME").map(PathBuf::from),
             allow_local_remotes: false,
+            reassign_owner: false,
         }
     }
 }
@@ -863,6 +867,7 @@ mod tests {
             roots: vec![e.ws.clone()],
             home: Some(e.home.clone()),
             allow_local_remotes: false,
+            reassign_owner: false,
         }
     }
 

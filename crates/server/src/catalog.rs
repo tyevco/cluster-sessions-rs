@@ -31,10 +31,16 @@ pub enum CatalogError {
 pub enum Claim {
     /// The pod owns it now (or already did).
     Claimed,
-    /// Still live on its owner: not moved.
+    /// Still live on the pod that has it: not moved.
     LiveElsewhere {
         pod: String,
         status: SessionStatus,
+    },
+    /// The target pod belongs to another owner than the session: not moved
+    /// (unless the claim reassigns the owner).
+    OtherOwner {
+        session: Option<String>,
+        pod: Option<String>,
     },
     NotFound,
 }
@@ -45,6 +51,32 @@ pub enum Claim {
 pub struct PodView<'a> {
     pub pod: &'a str,
     pub owner_slug: Option<&'a str>,
+    /// Unowned pods get no other pod's sessions, not even unowned ones
+    /// (`CSESS_REQUIRE_OWNER`): a pod that lost its label sees nothing new.
+    pub require_owner: bool,
+}
+
+impl PodView<'_> {
+    /// Whether this pod may see another pod's (crashed or archived)
+    /// session of owner `slug`.
+    pub fn shares(&self, slug: Option<&str>) -> bool {
+        match self.owner_slug {
+            Some(mine) => slug == Some(mine),
+            None => !self.require_owner && slug.is_none(),
+        }
+    }
+}
+
+/// Where a claim moves a session: the pod and that pod's owner slug.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimTarget<'a> {
+    pub pod: &'a str,
+    pub owner_slug: Option<&'a str>,
+    /// Live elsewhere: take it anyway (the operator only).
+    pub force: bool,
+    /// The target pod has another owner: move it anyway, and the session
+    /// takes the target's owner (the operator only).
+    pub reassign_owner: bool,
 }
 
 pub type Result<T, E = CatalogError> = std::result::Result<T, E>;
@@ -398,7 +430,19 @@ impl Catalog {
         )?)
     }
 
-    /// The pod that owns a session.
+    /// Gives `slug` to every session without an owner, of any status:
+    /// those of `pod` (its pod got its owner label), or all of them
+    /// (`None`: the operator hands the history from before owners existed
+    /// to one owner). Returns how many changed.
+    pub fn adopt_unowned(&self, slug: &str, pod: Option<&str>) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE sessions SET owner_slug = ?1
+             WHERE owner_slug IS NULL AND (?2 IS NULL OR pod_name = ?2)",
+            params![slug, pod],
+        )?)
+    }
+
+    /// The pod that has a session (the only one that writes to it).
     pub fn owner(&self, session_id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -410,22 +454,24 @@ impl Catalog {
             .optional()?)
     }
 
-    /// Moves a session to `pod` (a restore there), unless it is still live
-    /// (active or idle) on another pod and not `force`d. The new owner gets
-    /// it idle, until its transcript grows there.
+    /// Moves a session to the target pod (a restore there), unless it is
+    /// still live (active or idle) on another pod and not `force`d. The
+    /// session becomes the target pod's to write, idle until its transcript
+    /// grows there.
     ///
-    /// `by`: a pod claiming for itself may take over only sessions with its
-    /// own owner slug (an unowned pod: only unowned ones); others look
-    /// missing. `None` (the operator): any session. The session keeps its
-    /// owner slug either way.
+    /// `by`: a pod claiming for itself may take over only sessions it
+    /// [shares](PodView::shares); others look missing. `None` (the
+    /// operator): any session. Either way the target pod must have the
+    /// session's owner slug, unless `reassign_owner` (then the session takes
+    /// the target's); a claim never changes the owner otherwise.
     pub fn claim(
         &mut self,
         session_id: &str,
-        pod: &str,
+        to: ClaimTarget<'_>,
         by: Option<PodView<'_>>,
-        force: bool,
         now: DateTime<Utc>,
     ) -> Result<Claim> {
+        let pod = to.pod;
         let tx = self.conn.transaction()?;
         let row: Option<(String, String, Option<String>)> = tx
             .query_row(
@@ -441,20 +487,33 @@ impl Catalog {
             return Ok(Claim::Claimed);
         }
         if let Some(v) = by
-            && owner_slug.as_deref() != v.owner_slug
+            && !v.shares(owner_slug.as_deref())
         {
             return Ok(Claim::NotFound);
         }
+        if owner_slug.as_deref() != to.owner_slug && !to.reassign_owner {
+            return Ok(Claim::OtherOwner {
+                session: owner_slug,
+                pod: to.owner_slug.map(str::to_owned),
+            });
+        }
         let status: SessionStatus = status.parse().unwrap_or(SessionStatus::Active);
-        if matches!(status, SessionStatus::Active | SessionStatus::Idle) && !force {
+        if matches!(status, SessionStatus::Active | SessionStatus::Idle) && !to.force {
             return Ok(Claim::LiveElsewhere { pod: owner, status });
         }
         let now = now.to_rfc3339();
         tx.execute(
-            "UPDATE sessions SET pod_name = ?2, node_name = NULL, status = 'idle', last_active_at = ?3
+            "UPDATE sessions SET pod_name = ?2, node_name = NULL, status = 'idle', last_active_at = ?3,
+                 owner_slug = ?4
              WHERE session_id = ?1",
-            params![session_id, pod, now],
+            params![session_id, pod, now, to.owner_slug],
         )?;
+        if to.reassign_owner && owner_slug.as_deref() != to.owner_slug {
+            tracing::warn!(
+                session = %session_id, %pod, from = ?owner_slug, to = ?to.owner_slug,
+                "session moved to another owner"
+            );
+        }
         tx.execute(
             "INSERT OR IGNORE INTO pod_history (session_id, pod_name, first_seen) VALUES (?1, ?2, ?3)",
             params![session_id, pod, now],
@@ -491,15 +550,20 @@ impl Catalog {
         };
         if let Some(v) = visible_to {
             let pod = arg(v.pod.into());
-            // `IS` matches NULL to NULL: unowned pods see unowned sessions.
+            // `IS` matches NULL to NULL: unowned pods see unowned sessions
+            // (unless owners are required: then only their own).
             let slug = match v.owner_slug {
-                Some(s) => arg(s.into()),
-                None => "NULL".into(),
+                Some(s) => Some(arg(s.into())),
+                None if v.require_owner => None,
+                None => Some("NULL".into()),
             };
-            sql += &format!(
-                " AND (pod_name = {pod} OR (status IN ('crashed', 'archived') \
-                 AND owner_slug IS {slug}))"
-            );
+            sql += &match slug {
+                Some(slug) => format!(
+                    " AND (pod_name = {pod} OR (status IN ('crashed', 'archived') \
+                     AND owner_slug IS {slug}))"
+                ),
+                None => format!(" AND pod_name = {pod}"),
+            };
         }
         if let Some(s) = q.status {
             sql += &format!(" AND status = {}", arg(s.as_str().into()));
@@ -1189,12 +1253,12 @@ mod tests {
         ));
         // Live on p0: p1 can't claim it, unless forced.
         assert!(matches!(
-            cat.claim("s", "p1", None, false, Utc::now()).unwrap(),
+            cat.claim("s", to("p1", None), None, Utc::now()).unwrap(),
             Claim::LiveElsewhere { pod, .. } if pod == "p0"
         ));
         cat.mark_pod_crashed("p0").unwrap();
         assert_eq!(
-            cat.claim("s", "p1", None, false, Utc::now()).unwrap(),
+            cat.claim("s", to("p1", None), None, Utc::now()).unwrap(),
             Claim::Claimed
         );
         assert_eq!(cat.get("s").unwrap().unwrap().status, SessionStatus::Idle);
@@ -1208,7 +1272,7 @@ mod tests {
             Err(CatalogError::Conflict(o)) if o == off(0, 25)
         ));
         assert_eq!(
-            cat.claim("nope", "p1", None, false, Utc::now()).unwrap(),
+            cat.claim("nope", to("p1", None), None, Utc::now()).unwrap(),
             Claim::NotFound
         );
 
@@ -1423,7 +1487,20 @@ mod tests {
     }
 
     fn view<'a>(pod: &'a str, owner_slug: Option<&'a str>) -> Option<PodView<'a>> {
-        Some(PodView { pod, owner_slug })
+        Some(PodView {
+            pod,
+            owner_slug,
+            require_owner: false,
+        })
+    }
+
+    fn to<'a>(pod: &'a str, owner_slug: Option<&'a str>) -> ClaimTarget<'a> {
+        ClaimTarget {
+            pod,
+            owner_slug,
+            force: false,
+            reassign_owner: false,
+        }
     }
 
     fn ids(cat: &Catalog, v: Option<PodView<'_>>) -> Vec<String> {
@@ -1472,47 +1549,127 @@ mod tests {
         assert_eq!(ids(&cat, None), ["x", "y", "z"]);
 
         let by = |pod, slug| view(pod, slug);
+        let now = Utc::now();
         assert_eq!(
-            cat.claim("x", "bob-1", by("bob-1", Some("bob")), false, Utc::now())
+            cat.claim("x", to("bob-1", Some("bob")), by("bob-1", Some("bob")), now)
                 .unwrap(),
             Claim::NotFound
         );
         assert_eq!(
-            cat.claim("x", "legacy-1", by("legacy-1", None), false, Utc::now())
+            cat.claim("x", to("legacy-1", None), by("legacy-1", None), now)
+                .unwrap(),
+            Claim::NotFound
+        );
+        let alice = to("alice-1", Some("alice"));
+        assert_eq!(
+            cat.claim("z", alice, by("alice-1", Some("alice")), now)
                 .unwrap(),
             Claim::NotFound
         );
         assert_eq!(
-            cat.claim(
-                "z",
-                "alice-1",
-                by("alice-1", Some("alice")),
-                false,
-                Utc::now()
-            )
-            .unwrap(),
-            Claim::NotFound
-        );
-        assert_eq!(
-            cat.claim(
-                "x",
-                "alice-1",
-                by("alice-1", Some("alice")),
-                false,
-                Utc::now()
-            )
-            .unwrap(),
+            cat.claim("x", alice, by("alice-1", Some("alice")), now)
+                .unwrap(),
             Claim::Claimed
         );
-        // Moving keeps the owner; the operator may move anything.
+        // Moving keeps the owner.
         assert_eq!(
             cat.get("x").unwrap().unwrap().owner_slug.as_deref(),
             Some("alice")
         );
+    }
+
+    #[test]
+    fn the_operator_moves_a_session_to_another_owner_only_by_reassigning() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        add(&mut cat, "x", "alice-0", Some("alice"));
+        add(&mut cat, "z", "legacy-0", None);
+        cat.mark_pod_crashed("alice-0").unwrap();
+        cat.mark_pod_crashed("legacy-0").unwrap();
+        let now = Utc::now();
+        // Onto bob's pod, or an unowned one: refused, nothing moves.
         assert_eq!(
-            cat.claim("z", "alice-1", None, false, Utc::now()).unwrap(),
+            cat.claim("x", to("bob-0", Some("bob")), None, now).unwrap(),
+            Claim::OtherOwner {
+                session: Some("alice".into()),
+                pod: Some("bob".into())
+            }
+        );
+        assert!(matches!(
+            cat.claim("x", to("legacy-1", None), None, now).unwrap(),
+            Claim::OtherOwner { .. }
+        ));
+        // A legacy session onto an owned pod too.
+        assert!(matches!(
+            cat.claim("z", to("alice-1", Some("alice")), None, now)
+                .unwrap(),
+            Claim::OtherOwner { .. }
+        ));
+        let r = cat.get("x").unwrap().unwrap();
+        assert_eq!(
+            (r.pod_name.as_str(), r.owner_slug.as_deref()),
+            ("alice-0", Some("alice"))
+        );
+        // Same owner: fine.
+        assert_eq!(
+            cat.claim("x", to("alice-1", Some("alice")), None, now)
+                .unwrap(),
             Claim::Claimed
         );
+        // Reassigning: it moves, and becomes the target owner's.
+        cat.mark_pod_crashed("alice-1").unwrap();
+        let reassign = ClaimTarget {
+            reassign_owner: true,
+            ..to("bob-0", Some("bob"))
+        };
+        assert_eq!(cat.claim("x", reassign, None, now).unwrap(), Claim::Claimed);
+        let r = cat.get("x").unwrap().unwrap();
+        assert_eq!(
+            (r.pod_name.as_str(), r.owner_slug.as_deref()),
+            ("bob-0", Some("bob"))
+        );
+    }
+
+    #[test]
+    fn with_owners_required_an_unowned_pod_sees_only_its_own() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        add(&mut cat, "mine", "nolabel-0", None);
+        add(&mut cat, "legacy", "legacy-0", None);
+        cat.mark_pod_crashed("legacy-0").unwrap();
+        let strict = PodView {
+            pod: "nolabel-0",
+            owner_slug: None,
+            require_owner: true,
+        };
+        assert_eq!(ids(&cat, Some(strict)), ["mine"]);
+        assert_eq!(
+            cat.claim("legacy", to("nolabel-0", None), Some(strict), Utc::now())
+                .unwrap(),
+            Claim::NotFound
+        );
+        // Without the flag it would see (and could claim) the legacy one.
+        assert_eq!(ids(&cat, view("nolabel-0", None)), ["legacy", "mine"]);
+    }
+
+    #[test]
+    fn unowned_sessions_are_adopted_whatever_their_status() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        add(&mut cat, "a", "w-0", None);
+        add(&mut cat, "b", "w-0", None);
+        add(&mut cat, "c", "w-1", None);
+        add(&mut cat, "d", "w-0", Some("carol"));
+        cat.mark_pod_crashed("w-0").unwrap();
+        cat.mark_pod_crashed("w-1").unwrap();
+        // The pod got its label: its sessions, crashed ones too.
+        assert_eq!(cat.adopt_unowned("alice", Some("w-0")).unwrap(), 2);
+        let slug = |cat: &Catalog, id| cat.get(id).unwrap().unwrap().owner_slug;
+        assert_eq!(slug(&cat, "a").as_deref(), Some("alice"));
+        assert_eq!(slug(&cat, "c"), None);
+        // An owner is never overwritten.
+        assert_eq!(slug(&cat, "d").as_deref(), Some("carol"));
+        // The operator hands the rest of the history to one owner.
+        assert_eq!(cat.adopt_unowned("alice", None).unwrap(), 1);
+        assert_eq!(slug(&cat, "c").as_deref(), Some("alice"));
+        assert!(ids(&cat, view("legacy-9", None)).is_empty());
     }
 
     #[test]
