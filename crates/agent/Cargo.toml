@@ -34,5 +34,6 @@ zstd = "0.14.5"
 [dev-dependencies]
 axum = "0.8.9"
 cluster-sessions-server = { path = "../server" }
+futures = "0.3.34"
 object_store = "0.14.2"
 tempfile = "3"

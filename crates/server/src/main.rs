@@ -24,6 +24,10 @@ async fn main() -> anyhow::Result<()> {
     let store = blob_store::open(&config)?;
     let state = Arc::new(AppState::new(config.token.clone(), catalog, store));
 
+    tokio::spawn(cluster_sessions_server::compaction::run(
+        state.clone(),
+        Duration::from_secs(600),
+    ));
     tokio::spawn(watcher::run_sweeper(
         state.clone(),
         Duration::from_secs(config.heartbeat_timeout_secs),

@@ -6,6 +6,7 @@
 
 pub mod blob_store;
 pub mod catalog;
+pub mod compaction;
 pub mod config;
 pub mod server;
 pub mod watcher;
