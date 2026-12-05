@@ -148,6 +148,34 @@ impl WorkerPods {
     }
 }
 
+/// A labelled pod's sessions with no owner (from before it had the label)
+/// become its owner's, crashed and archived ones too: they are never
+/// written again, so adopting them on their next write would leave them
+/// ownerless (and visible to every unowned pod) for good.
+#[cfg(feature = "k8s")]
+pub fn adopt_owners(
+    state: &AppState,
+    ev: &kube::runtime::watcher::Event<k8s_openapi::api::core::v1::Pod>,
+) {
+    use kube::runtime::watcher::Event;
+    let (Event::Apply(p) | Event::InitApply(p)) = ev else {
+        return;
+    };
+    let (Some(pod), Some(slug)) = (p.metadata.name.as_deref(), pod_owner_slug(p)) else {
+        return;
+    };
+    let n = state
+        .catalog
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .adopt_unowned(&slug, Some(pod));
+    match n {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(%pod, owner = %slug, sessions = n, "unowned sessions adopted"),
+        Err(e) => tracing::error!(%pod, "adopting unowned sessions: {e}"),
+    }
+}
+
 /// A pod's owner slug: its non-empty `herdr.dev/owner-slug` label.
 #[cfg(feature = "k8s")]
 pub fn pod_owner_slug(pod: &k8s_openapi::api::core::v1::Pod) -> Option<String> {
@@ -309,6 +337,7 @@ pub async fn watch_pods(state: Arc<AppState>, namespace: Option<String>, selecto
         match ev {
             Ok(ev) => {
                 state.worker_pods.observe(&ev);
+                adopt_owners(&state, &ev);
                 for (pod, why) in tracker.handle(ev) {
                     let n = state
                         .catalog

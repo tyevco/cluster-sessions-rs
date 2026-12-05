@@ -160,6 +160,7 @@ fn opts(w: &World, no_git_patch: bool) -> RestoreOptions {
         roots: vec![w.base.clone()],
         home: None,
         allow_local_remotes: true,
+        reassign_owner: false,
     }
 }
 
