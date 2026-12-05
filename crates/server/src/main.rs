@@ -11,6 +11,9 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // kube (and anything else on rustls) panics on its first TLS connection
+    // when more than one crypto backend is compiled in, as here: pick one.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
@@ -29,11 +32,18 @@ async fn main() -> anyhow::Result<()> {
     ));
     #[cfg(feature = "k8s")]
     if !config.no_k8s {
-        tokio::spawn(watcher::watch_pods(
+        let watch = tokio::spawn(watcher::watch_pods(
             state.clone(),
             config.namespace.clone(),
             config.pod_selector.clone(),
         ));
+        // A dead watcher must not go unnoticed: heartbeats still work, but
+        // pod deaths are then only caught after the timeout.
+        tokio::spawn(async move {
+            if let Err(e) = watch.await {
+                tracing::error!("pod watcher died: {e}; crash detection falls back to heartbeats");
+            }
+        });
     }
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(addr = %config.listen, storage = ?config.storage, "listening");
