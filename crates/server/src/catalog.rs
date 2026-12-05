@@ -571,6 +571,118 @@ impl Catalog {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Sessions worth compacting: not active, with more than one chunk in a
+    /// stream (the transcript's current generation, or a folder file's).
+    /// Returns `(session_id, file)`, file `None` for the transcript.
+    pub fn compaction_candidates(&self, limit: usize) -> Result<Vec<(String, Option<String>)>> {
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT s.session_id FROM sessions s JOIN chunks c
+               ON c.session_id = s.session_id AND c.generation = s.generation
+             WHERE s.status != 'active'
+             GROUP BY s.session_id HAVING COUNT(*) > 1 LIMIT ?1",
+        )?;
+        for id in stmt.query_map([limit as i64], |r| r.get::<_, String>(0))? {
+            out.push((id?, None));
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT f.session_id, f.path FROM session_files f
+               JOIN sessions s ON s.session_id = f.session_id
+               JOIN file_chunks c ON c.session_id = f.session_id AND c.path = f.path AND c.generation = f.generation
+             WHERE s.status != 'active'
+             GROUP BY f.session_id, f.path HAVING COUNT(*) > 1 LIMIT ?1",
+        )?;
+        for row in stmt.query_map([limit as i64], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (id, path) = row?;
+            out.push((id, Some(path)));
+        }
+        Ok(out)
+    }
+
+    /// Replaces a stream's chunks `[0, end)` of `generation` with one stored
+    /// blob, if the stream is still exactly there (no chunk added or
+    /// generation started since it was read). Returns the replaced blob keys,
+    /// to delete; `None` when it moved on.
+    pub fn swap_in_compacted(
+        &mut self,
+        session_id: &str,
+        file: Option<&str>,
+        generation: u64,
+        end: u64,
+        blob_key: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let tx = self.conn.transaction()?;
+        let position: Option<BackupOffset> = match file {
+            None => tx
+                .query_row(
+                    "SELECT generation, acked_offset FROM sessions WHERE session_id = ?1",
+                    [session_id],
+                    |r| Ok(BackupOffset { generation: r.get(0)?, acked_offset: r.get(1)? }),
+                )
+                .optional()?,
+            Some(path) => tx
+                .query_row(
+                    "SELECT generation, acked_offset FROM session_files WHERE session_id = ?1 AND path = ?2",
+                    params![session_id, path],
+                    |r| Ok(BackupOffset { generation: r.get(0)?, acked_offset: r.get(1)? }),
+                )
+                .optional()?,
+        };
+        if position
+            != Some(BackupOffset {
+                generation,
+                acked_offset: end,
+            })
+        {
+            return Ok(None);
+        }
+        let (table, path_clause) = match file {
+            None => ("chunks", ""),
+            Some(_) => ("file_chunks", " AND path = ?3"),
+        };
+        let old: Vec<String> = {
+            let sql = format!(
+                "SELECT blob_key FROM {table} WHERE session_id = ?1 AND generation = ?2{path_clause}"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            match file {
+                None => stmt
+                    .query_map(params![session_id, generation], |r| r.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?,
+                Some(p) => stmt
+                    .query_map(params![session_id, generation, p], |r| r.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?,
+            }
+        };
+        match file {
+            None => {
+                tx.execute(
+                    "DELETE FROM chunks WHERE session_id = ?1 AND generation = ?2",
+                    params![session_id, generation],
+                )?;
+                tx.execute(
+                    "INSERT INTO chunks (session_id, generation, offset_start, offset_end, blob_key) VALUES (?1, ?2, 0, ?3, ?4)",
+                    params![session_id, generation, end, blob_key],
+                )?;
+            }
+            Some(p) => {
+                tx.execute(
+                    "DELETE FROM file_chunks WHERE session_id = ?1 AND path = ?2 AND generation = ?3",
+                    params![session_id, p, generation],
+                )?;
+                tx.execute(
+                    "INSERT INTO file_chunks (session_id, path, generation, offset_start, offset_end, blob_key)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5)",
+                    params![session_id, p, generation, end, blob_key],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(Some(old.into_iter().filter(|k| k != blob_key).collect()))
+    }
+
     /// Marks every active or idle session on `pod` crashed. Returns how many.
     pub fn mark_pod_crashed(&self, pod: &str) -> Result<usize> {
         Ok(self.conn.execute(
@@ -746,6 +858,37 @@ mod tests {
             bundle_bytes: 0,
             truncated: false,
         }
+    }
+
+    #[test]
+    fn a_compaction_swap_gives_way_to_a_newer_append() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        let m = SessionMetaUpdate::default();
+        commit(&mut cat, "p", 0, 0, 10, &m).unwrap();
+        commit(&mut cat, "p", 0, 10, 20, &m).unwrap();
+        // Read at 20, but a chunk lands before the swap: no swap.
+        commit(&mut cat, "p", 0, 20, 30, &m).unwrap();
+        assert_eq!(
+            cat.swap_in_compacted("s", None, 0, 20, "s/merged").unwrap(),
+            None
+        );
+        assert_eq!(cat.chunks("s", 0).unwrap().len(), 3);
+        // Up to date: swapped, and the old keys come back for deletion.
+        let old = cat
+            .swap_in_compacted("s", None, 0, 30, "s/merged")
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.len(), 3);
+        let c = cat.chunks("s", 0).unwrap();
+        assert_eq!(
+            (
+                c.len(),
+                c[0].offset_start,
+                c[0].offset_end,
+                c[0].blob_key.as_str()
+            ),
+            (1, 0, 30, "s/merged")
+        );
     }
 
     #[test]
