@@ -340,3 +340,77 @@ async fn the_server_rejects_bad_checkpoints() {
     );
     assert_eq!(detail(&server).await.checkpoints.len(), 1);
 }
+
+#[tokio::test]
+async fn a_dead_agent_crashes_its_sessions_and_a_live_one_revives_them() {
+    use cluster_sessions_proto::SessionStatus;
+    use cluster_sessions_server::watcher::sweep;
+    use std::time::Duration;
+
+    let state = Arc::new(AppState::new(
+        TOKEN.into(),
+        Catalog::open_in_memory().unwrap(),
+        Arc::new(InMemory::new()),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let app = router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let home = tempfile::tempdir().unwrap();
+    let path = transcript(home.path());
+    append(&path, &user("/w", "hi"));
+    let daemon = |home: PathBuf| {
+        let mut cfg = TailerConfig::new(server.clone(), "herdr-worker-0".into(), home);
+        cfg.token = Some(TOKEN.into());
+        cfg.heartbeat_every = Duration::from_millis(100);
+        cfg.debounce = Duration::from_millis(100);
+        tokio::spawn(Tailer::new(cfg).unwrap().run())
+    };
+    let timeout = Duration::from_millis(600);
+    let idle = Duration::from_secs(3600);
+    let status = || async { detail(&server).await.record.status };
+
+    let first = daemon(home.path().to_path_buf());
+    for _ in 0..50 {
+        if detail_opt(&server).await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Heartbeats keep it alive across sweeps.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    sweep(&state, timeout, idle).unwrap();
+    assert_eq!(status().await, SessionStatus::Active);
+
+    // The agent dies: after the timeout, its session is crashed.
+    first.abort();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    sweep(&state, timeout, idle).unwrap();
+    assert_eq!(status().await, SessionStatus::Crashed);
+
+    // A new agent and a new line bring it back.
+    let second = daemon(home.path().to_path_buf());
+    append(&path, &user("/w", "back"));
+    let mut revived = false;
+    for _ in 0..50 {
+        if status().await == SessionStatus::Active {
+            revived = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    second.abort();
+    assert!(revived, "session should be active again");
+}
+
+async fn detail_opt(server: &str) -> Option<SessionDetail> {
+    let r = reqwest::Client::new()
+        .get(format!("{server}/v1/sessions/{ID}"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .ok()?;
+    r.status().is_success().then_some(())?;
+    r.json().await.ok()
+}

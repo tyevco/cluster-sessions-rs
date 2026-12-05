@@ -18,7 +18,7 @@ use cluster_sessions_proto::paths::is_uuid;
 use cluster_sessions_proto::transcript::SessionMetaUpdate;
 use cluster_sessions_proto::{
     ChunkAck, DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES, GitCheckpoint,
-    HandshakeRequest, HandshakeResponse, SessionDetail, SessionQuery, SessionRecord,
+    HandshakeRequest, HandshakeResponse, Heartbeat, SessionDetail, SessionQuery, SessionRecord,
 };
 use object_store::{ObjectStoreExt, PutPayload};
 use sha2::{Digest, Sha256};
@@ -44,6 +44,7 @@ pub struct AppState {
     /// Serializes chunk uploads, so the placement check, the blob write and
     /// the commit see one consistent position.
     pub upload_lock: tokio::sync::Mutex<()>,
+    pub liveness: crate::watcher::Liveness,
 }
 
 impl AppState {
@@ -53,6 +54,7 @@ impl AppState {
             catalog: Mutex::new(catalog),
             store,
             upload_lock: tokio::sync::Mutex::new(()),
+            liveness: Default::default(),
         }
     }
 
@@ -63,6 +65,7 @@ impl AppState {
 
 pub fn router(state: Arc<AppState>) -> Router {
     let v1 = Router::new()
+        .route("/heartbeat", post(heartbeat))
         .route("/sessions/handshake", post(handshake))
         .route("/sessions", get(list_sessions))
         .route("/sessions/{id}", get(session_detail))
@@ -132,10 +135,16 @@ fn bad(msg: impl Into<String>) -> ApiError {
     ApiError::BadRequest(msg.into())
 }
 
+async fn heartbeat(State(state): State<Arc<AppState>>, Json(hb): Json<Heartbeat>) -> StatusCode {
+    state.liveness.beat(&hb.pod_name);
+    StatusCode::NO_CONTENT
+}
+
 async fn handshake(
     State(state): State<Arc<AppState>>,
     Json(req): Json<HandshakeRequest>,
 ) -> ApiResult<Json<HandshakeResponse>> {
+    state.liveness.beat(&req.pod_name);
     let offsets = state
         .catalog()
         .offsets(req.sessions.iter().map(|s| s.session_id.as_str()))?;

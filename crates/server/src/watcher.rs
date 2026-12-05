@@ -1,0 +1,321 @@
+//! Crash detection: which sessions can no longer be running.
+//!
+//! Two signals, either enough on its own:
+//! - **Heartbeats.** Each agent posts one every few seconds. A pod with live
+//!   sessions and no heartbeat for `timeout` has them marked crashed. This
+//!   works without Kubernetes, and it covers a hung agent too.
+//! - **Pod events** (Kubernetes only). A worker pod deleted, failed, or with
+//!   a container restart has its sessions marked crashed at once.
+//!
+//! A crashed session goes back to active when its transcript grows again
+//! (the next chunk commit sets it).
+//!
+//! The sweeper also marks active sessions idle once they have had no writes
+//! for `idle_after`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::server::AppState;
+
+/// When each pod last sent a heartbeat, since this server started.
+pub struct Liveness {
+    started: Instant,
+    seen: Mutex<HashMap<String, Instant>>,
+}
+
+impl Default for Liveness {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            seen: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl Liveness {
+    pub fn beat(&self, pod: &str) {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pod.to_owned(), Instant::now());
+    }
+
+    /// A pod not heard from since start counts from the start, so a server
+    /// restart gives every pod one full timeout to check in.
+    fn last(&self, pod: &str) -> Instant {
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(pod)
+            .copied()
+            .unwrap_or(self.started)
+    }
+}
+
+/// The pods among `live` silent for longer than `timeout`.
+pub fn silent_pods(
+    live: &[String],
+    last: impl Fn(&str) -> Instant,
+    now: Instant,
+    timeout: Duration,
+) -> Vec<String> {
+    live.iter()
+        .filter(|p| now.saturating_duration_since(last(p)) > timeout)
+        .cloned()
+        .collect()
+}
+
+/// Runs until dropped: every `every`, crash silent pods' sessions and idle
+/// quiet ones.
+pub async fn run_sweeper(
+    state: Arc<AppState>,
+    timeout: Duration,
+    idle_after: Duration,
+    every: Duration,
+) {
+    let mut tick = tokio::time::interval(every);
+    loop {
+        tick.tick().await;
+        if let Err(e) = sweep(&state, timeout, idle_after) {
+            tracing::warn!("sweep: {e:#}");
+        }
+    }
+}
+
+pub fn sweep(state: &AppState, timeout: Duration, idle_after: Duration) -> anyhow::Result<()> {
+    let cat = state.catalog.lock().unwrap_or_else(|e| e.into_inner());
+    let live = cat.live_pods()?;
+    for pod in silent_pods(&live, |p| state.liveness.last(p), Instant::now(), timeout) {
+        let n = cat.mark_pod_crashed(&pod)?;
+        tracing::warn!(%pod, sessions = n, "no heartbeat; sessions marked crashed");
+    }
+    let cutoff = chrono::Utc::now() - chrono::Duration::from_std(idle_after)?;
+    let idled = cat.mark_idle(cutoff)?;
+    if idled > 0 {
+        tracing::info!(sessions = idled, "marked idle");
+    }
+    Ok(())
+}
+
+/// Turns worker pod watch events into "this pod's sessions are gone".
+/// Free of I/O so it can be tested without an API server.
+#[cfg(feature = "k8s")]
+#[derive(Default)]
+pub struct PodTracker {
+    /// Container restarts last seen per pod.
+    restarts: HashMap<String, i32>,
+    /// Pods listed in the current relist (`Init` .. `InitDone`).
+    relist: Vec<String>,
+}
+
+#[cfg(feature = "k8s")]
+impl PodTracker {
+    /// Pods whose sessions this event ends, each with the reason.
+    pub fn handle(
+        &mut self,
+        ev: kube::runtime::watcher::Event<k8s_openapi::api::core::v1::Pod>,
+    ) -> Vec<(String, &'static str)> {
+        use kube::runtime::watcher::Event;
+        match ev {
+            Event::Apply(pod) => self.apply(&pod).into_iter().collect(),
+            Event::InitApply(pod) => {
+                if let Some(n) = pod.metadata.name.clone() {
+                    self.relist.push(n);
+                }
+                self.apply(&pod).into_iter().collect()
+            }
+            Event::Delete(pod) => match pod.metadata.name {
+                Some(name) => {
+                    self.restarts.remove(&name);
+                    vec![(name, "pod deleted")]
+                }
+                None => vec![],
+            },
+            Event::Init => {
+                self.relist.clear();
+                vec![]
+            }
+            Event::InitDone => {
+                // Pods that vanished while the watch was down.
+                let listed = std::mem::take(&mut self.relist);
+                let gone: Vec<String> = self
+                    .restarts
+                    .keys()
+                    .filter(|p| !listed.contains(p))
+                    .cloned()
+                    .collect();
+                for p in &gone {
+                    self.restarts.remove(p);
+                }
+                gone.into_iter().map(|p| (p, "pod gone")).collect()
+            }
+        }
+    }
+
+    fn apply(&mut self, pod: &k8s_openapi::api::core::v1::Pod) -> Option<(String, &'static str)> {
+        let name = pod.metadata.name.clone()?;
+        let status = pod.status.as_ref();
+        let phase = status.and_then(|s| s.phase.as_deref()).unwrap_or("");
+        let restarts: i32 = status
+            .and_then(|s| s.container_statuses.as_ref())
+            .map(|cs| cs.iter().map(|c| c.restart_count).sum())
+            .unwrap_or(0);
+        let before = self.restarts.insert(name.clone(), restarts);
+        if matches!(phase, "Failed" | "Succeeded") {
+            return Some((name, "pod stopped"));
+        }
+        if pod.metadata.deletion_timestamp.is_some() {
+            return Some((name, "pod terminating"));
+        }
+        // A container restart kills the claude processes in it. The first
+        // sighting only sets the baseline.
+        match before {
+            Some(b) if restarts > b => Some((name, "container restarted")),
+            _ => None,
+        }
+    }
+}
+
+/// Follows the worker pods (label `selector`) until dropped, marking the
+/// sessions of a dead pod crashed.
+#[cfg(feature = "k8s")]
+pub async fn watch_pods(state: Arc<AppState>, namespace: Option<String>, selector: String) {
+    use futures::StreamExt;
+    use k8s_openapi::api::core::v1::Pod;
+    use kube::runtime::watcher;
+
+    let client = match kube::Client::try_default().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("no Kubernetes client ({e:#}); crash detection uses heartbeats only");
+            return;
+        }
+    };
+    let api: kube::Api<Pod> = match &namespace {
+        Some(ns) => kube::Api::namespaced(client, ns),
+        None => kube::Api::default_namespaced(client),
+    };
+    let mut tracker = PodTracker::default();
+    let mut events = watcher(api, watcher::Config::default().labels(&selector)).boxed();
+    tracing::info!(%selector, "watching worker pods");
+    while let Some(ev) = events.next().await {
+        match ev {
+            Ok(ev) => {
+                for (pod, why) in tracker.handle(ev) {
+                    let n = state
+                        .catalog
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_pod_crashed(&pod);
+                    match n {
+                        Ok(0) => {}
+                        Ok(n) => tracing::warn!(%pod, sessions = n, why, "sessions marked crashed"),
+                        Err(e) => tracing::error!(%pod, "marking crashed: {e}"),
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("pod watch: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_means_past_the_timeout() {
+        let now = Instant::now();
+        let t = Duration::from_secs(20);
+        let live = vec!["a".to_string(), "b".to_string()];
+        let last = |p: &str| {
+            if p == "a" {
+                now - Duration::from_secs(5)
+            } else {
+                now - Duration::from_secs(30)
+            }
+        };
+        assert_eq!(silent_pods(&live, last, now, t), ["b"]);
+    }
+
+    #[test]
+    fn unseen_pods_get_one_timeout_from_start() {
+        let l = Liveness::default();
+        let start = l.last("never");
+        l.beat("p");
+        assert!(l.last("p") >= start);
+        assert_eq!(l.last("never"), start);
+    }
+
+    #[cfg(feature = "k8s")]
+    mod pods {
+        use super::super::*;
+        use k8s_openapi::api::core::v1::{ContainerStatus, Pod, PodStatus};
+        use kube::runtime::watcher::Event;
+
+        fn pod(name: &str, phase: &str, restarts: i32) -> Pod {
+            let mut p = Pod::default();
+            p.metadata.name = Some(name.into());
+            p.status = Some(PodStatus {
+                phase: Some(phase.into()),
+                container_statuses: Some(vec![ContainerStatus {
+                    restart_count: restarts,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+            p
+        }
+
+        #[test]
+        fn restarts_failures_and_deletes_end_sessions() {
+            let mut t = PodTracker::default();
+            // First sighting is a baseline, even with earlier restarts.
+            assert!(t.handle(Event::Apply(pod("w-0", "Running", 2))).is_empty());
+            assert!(t.handle(Event::Apply(pod("w-0", "Running", 2))).is_empty());
+            assert_eq!(
+                t.handle(Event::Apply(pod("w-0", "Running", 3))),
+                [("w-0".into(), "container restarted")]
+            );
+            assert_eq!(
+                t.handle(Event::Apply(pod("w-0", "Failed", 3))),
+                [("w-0".into(), "pod stopped")]
+            );
+            let mut dying = pod("w-1", "Running", 0);
+            dying.metadata.deletion_timestamp =
+                Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                    k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+                ));
+            assert_eq!(
+                t.handle(Event::Apply(dying)),
+                [("w-1".into(), "pod terminating")]
+            );
+            assert_eq!(
+                t.handle(Event::Delete(pod("w-1", "Running", 0))),
+                [("w-1".into(), "pod deleted")]
+            );
+        }
+
+        #[test]
+        fn a_relist_catches_pods_deleted_while_the_watch_was_down() {
+            let mut t = PodTracker::default();
+            t.handle(Event::Apply(pod("w-0", "Running", 0)));
+            t.handle(Event::Apply(pod("w-1", "Running", 0)));
+            assert!(t.handle(Event::Init).is_empty());
+            assert!(
+                t.handle(Event::InitApply(pod("w-0", "Running", 0)))
+                    .is_empty()
+            );
+            assert_eq!(t.handle(Event::InitDone), [("w-1".into(), "pod gone")]);
+            // A restart noticed in the relist still counts.
+            t.handle(Event::Init);
+            assert_eq!(
+                t.handle(Event::InitApply(pod("w-0", "Running", 1))),
+                [("w-0".into(), "container restarted")]
+            );
+            assert!(t.handle(Event::InitDone).is_empty());
+        }
+    }
+}

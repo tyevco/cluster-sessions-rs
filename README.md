@@ -8,9 +8,9 @@ It is the third piece next to [`herdr-cluster`](https://github.com/tyevco/herdr-
 (one herdr-core over many pods) and
 [`cluster-swap-rs`](https://github.com/tyevco/cluster-swap-rs) (shared Claude accounts).
 
-> **Status:** backup, git checkpoints and the `csess ls`, `inspect` and
-> `snapshot` commands work end to end. Not yet built: the pod watcher and
-> restore.
+> **Status:** backup, git checkpoints, crash detection (heartbeats plus a
+> pod watcher) and the `csess ls`, `inspect` and `snapshot` commands work end
+> to end. Not yet built: restore.
 
 ## Why
 
@@ -65,9 +65,12 @@ herdr-cluster can re-run a command on another pod (`cluster.resume` with
 
 - One row per session: pod, node, `cwd`, repo, branch, `HEAD`, summary,
   status (`Active` / `Idle` / `Crashed` / `Archived`), generation, acked offset.
-- A pod watcher marks a pod's `Active` sessions `Crashed` when the pod fails,
-  is deleted, or its container restarts (OOMKilled, Error). A heartbeat sweep
-  does the same after 20 s of silence.
+- A pod watcher marks a pod's live sessions `Crashed` when the pod fails,
+  is deleted or terminating, or a container restarts (OOMKilled, Error). A
+  heartbeat sweep does the same after 20 s of silence (agents beat every 5 s,
+  on their own task so slow uploads can't delay them); it is the only signal
+  with `--no-k8s`. A crashed session turns `Active` again when its transcript
+  grows.
 - Idle sessions (>10 min) are compacted into one `transcript.jsonl.zst`.
 
 **Restore** (`hydrator.rs`)

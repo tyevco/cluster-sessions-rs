@@ -22,7 +22,9 @@ use anyhow::Context;
 use cluster_sessions_proto::api::{PART_META, PART_PATCH, PART_UNTRACKED, headers};
 use cluster_sessions_proto::paths::session_id_of;
 use cluster_sessions_proto::transcript::{SessionMetaUpdate, complete_prefix_len};
-use cluster_sessions_proto::{BackupOffset, ChunkAck, HandshakeRequest, HandshakeResponse};
+use cluster_sessions_proto::{
+    BackupOffset, ChunkAck, HandshakeRequest, HandshakeResponse, Heartbeat,
+};
 use reqwest::StatusCode;
 use sha2::{Digest, Sha256};
 
@@ -42,6 +44,8 @@ pub struct TailerConfig {
     pub debounce: Duration,
     pub rescan_every: Duration,
     pub checkpoint_every: Duration,
+    /// How often the daemon tells the server this pod is alive.
+    pub heartbeat_every: Duration,
     pub limits: Limits,
 }
 
@@ -57,6 +61,7 @@ impl TailerConfig {
             debounce: Duration::from_millis(1500),
             rescan_every: Duration::from_secs(30),
             checkpoint_every: Duration::from_secs(300),
+            heartbeat_every: Duration::from_secs(5),
             limits: Limits::default(),
         }
     }
@@ -373,6 +378,20 @@ impl Tailer {
         })?;
         watcher.watch(&projects, RecursiveMode::Recursive)?;
 
+        // Heartbeats run apart from syncing: a slow upload or a big git
+        // checkpoint must not make the pod look dead.
+        let beats = tokio::spawn(heartbeats(
+            self.http.clone(),
+            self.url("/heartbeat"),
+            self.cfg.token.clone(),
+            Heartbeat {
+                pod_name: self.cfg.pod_name.clone(),
+                node_name: self.cfg.node_name.clone(),
+            },
+            self.cfg.heartbeat_every,
+        ));
+        let _stop_beats = AbortOnDrop(beats);
+
         self.handshake_until_ok().await;
         self.sync_all().await?;
 
@@ -447,6 +466,39 @@ fn last_cwd(path: &Path) -> Option<String> {
     let mut meta = SessionMetaUpdate::default();
     meta.observe_chunk(&buf[start..]);
     meta.cwd
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Posts a heartbeat every `every` until aborted.
+async fn heartbeats(
+    http: reqwest::Client,
+    url: String,
+    token: Option<String>,
+    hb: Heartbeat,
+    every: Duration,
+) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let mut req = http
+            .post(&url)
+            .json(&hb)
+            .timeout(every.max(Duration::from_secs(2)));
+        if let Some(t) = &token {
+            req = req.bearer_auth(t);
+        }
+        if let Err(e) = req.send().await.and_then(|r| r.error_for_status()) {
+            tracing::debug!(error = %e, "heartbeat failed");
+        }
+    }
 }
 
 fn next_generation(o: BackupOffset) -> BackupOffset {

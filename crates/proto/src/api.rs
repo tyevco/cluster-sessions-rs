@@ -2,6 +2,7 @@
 //!
 //! | endpoint | body → reply |
 //! |---|---|
+//! | `POST /v1/heartbeat` | [`Heartbeat`] → `204` |
 //! | `POST /v1/sessions/handshake` | [`HandshakeRequest`] → [`HandshakeResponse`] |
 //! | `POST /v1/sessions/{id}/chunks` | zstd bytes + [`CHUNK_HEADERS`] → [`ChunkAck`] |
 //! | `POST /v1/sessions/{id}/checkpoint` | multipart: [`GitCheckpoint`] + blobs → `204` |
@@ -60,6 +61,14 @@ pub const CHUNK_HEADERS: &[&str] = &[
     headers::ENCODED_CWD,
     headers::POD,
 ];
+
+/// `POST /v1/heartbeat`, every few seconds from each agent. A pod silent for
+/// longer than the server's timeout has its active sessions marked crashed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heartbeat {
+    pub pod_name: String,
+    pub node_name: Option<String>,
+}
 
 /// Sent by an agent when it starts, and after it reconnects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
