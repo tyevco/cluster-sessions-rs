@@ -47,6 +47,8 @@ pub struct AppState {
     /// the commit see one consistent position.
     pub upload_lock: tokio::sync::Mutex<()>,
     pub liveness: crate::watcher::Liveness,
+    /// Accept checkpoints whose remote is a local path (tests only).
+    pub allow_local_remotes: bool,
 }
 
 impl AppState {
@@ -57,6 +59,7 @@ impl AppState {
             store,
             upload_lock: tokio::sync::Mutex::new(()),
             liveness: Default::default(),
+            allow_local_remotes: false,
         }
     }
 
@@ -426,6 +429,9 @@ async fn upload_checkpoint(
     if meta.session_id != session_id {
         return Err(bad("meta is for another session"));
     }
+    // These become git arguments and paths on whichever pod restores it.
+    cluster_sessions_proto::validate::check_checkpoint(&meta, state.allow_local_remotes)
+        .map_err(|e| bad(format!("bad checkpoint: {e}")))?;
     for (part, blob, declared, cap) in [
         (
             PART_PATCH,
@@ -555,9 +561,12 @@ async fn session_detail(
     Query(dq): Query<DetailQuery>,
 ) -> ApiResult<Json<SessionDetail>> {
     let want = dq.tail.unwrap_or(TAIL_LINES).min(MAX_TAIL_LINES);
-    let (record, pod_history, chunks, checkpoints) = {
+    let (record, pod_history, chunks, checkpoints, pinned_remote) = {
         let cat = state.catalog();
         let record = cat.get(&session_id)?.ok_or(ApiError::NotFound)?;
+        let pinned = cat
+            .pinned_remote(&session_id)?
+            .map(|remote| cluster_sessions_proto::PinnedRemote { remote });
         let history = cat.pod_history(&session_id)?;
         let chunks = cat.chunks(&session_id, record.offset.generation)?;
         let checkpoints = cat
@@ -565,7 +574,7 @@ async fn session_detail(
             .into_iter()
             .map(|(c, _)| c)
             .collect();
-        (record, history, chunks, checkpoints)
+        (record, history, chunks, checkpoints, pinned)
     };
 
     // Read chunks from the end until there are enough lines for the tail.
@@ -595,6 +604,7 @@ async fn session_detail(
         checkpoints,
         pod_history,
         tail,
+        pinned_remote,
     }))
 }
 

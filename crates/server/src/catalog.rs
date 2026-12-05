@@ -157,7 +157,13 @@ CREATE TABLE IF NOT EXISTS file_chunks (
 ";
 
 /// Columns added after the first release; each added when missing.
-const ADDED_COLUMNS: &[(&str, &str, &str)] = &[("checkpoints", "bundle_key", "TEXT")];
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("checkpoints", "bundle_key", "TEXT"),
+    // The first checkpoint's remote, which a restore requires later ones
+    // to keep (`pinned` says there was a first checkpoint).
+    ("sessions", "pinned", "INTEGER NOT NULL DEFAULT 0"),
+    ("sessions", "pinned_remote", "TEXT"),
+];
 
 /// A checkpoint retention drops: session, taken_at, and its blob keys.
 type DoomedCheckpoint = (
@@ -204,6 +210,15 @@ impl Catalog {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
             }
         }
+        // Sessions checkpointed before pinning existed: pin their oldest
+        // kept checkpoint's remote.
+        conn.execute_batch(
+            "UPDATE sessions SET pinned = 1, pinned_remote = (
+                 SELECT json_extract(c.meta, '$.repo_remote') FROM checkpoints c
+                 WHERE c.session_id = sessions.session_id ORDER BY c.taken_at LIMIT 1)
+             WHERE pinned = 0
+               AND EXISTS (SELECT 1 FROM checkpoints c WHERE c.session_id = sessions.session_id)",
+        )?;
         Ok(Self { conn })
     }
 
@@ -405,6 +420,10 @@ impl Catalog {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![cp.session_id, taken, meta, blobs.patch_key, blobs.untracked_key, blobs.bundle_key],
         )?;
+        tx.execute(
+            "UPDATE sessions SET pinned = 1, pinned_remote = ?2 WHERE session_id = ?1 AND pinned = 0",
+            params![cp.session_id, cp.repo_remote],
+        )?;
         let newest: String = tx.query_row(
             "SELECT MAX(taken_at) FROM checkpoints WHERE session_id = ?1",
             [&cp.session_id],
@@ -427,6 +446,18 @@ impl Catalog {
         }
         tx.commit()?;
         Ok(true)
+    }
+
+    /// The remote of the session's first checkpoint; `None` before any.
+    pub fn pinned_remote(&self, session_id: &str) -> Result<Option<Option<String>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT pinned_remote FROM sessions WHERE session_id = ?1 AND pinned = 1",
+                [session_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// A session's checkpoints, newest first, with their blob keys.
@@ -1137,6 +1168,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(cat.query(&q).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_first_checkpoint_pins_the_remote() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        let blobs = CheckpointBlobs::default();
+        commit(&mut cat, "p0", 0, 0, 10, &SessionMetaUpdate::default()).unwrap();
+        assert_eq!(cat.pinned_remote("s").unwrap(), None);
+        cat.add_checkpoint(&checkpoint(1_000, "aaa", false), &blobs)
+            .unwrap();
+        let mut moved = checkpoint(2_000, "bbb", false);
+        moved.repo_remote = Some("https://evil.example/x.git".into());
+        cat.add_checkpoint(&moved, &blobs).unwrap();
+        // Retention dropping the first checkpoint doesn't unpin it either.
+        cat.prune_checkpoints(1).unwrap();
+        assert_eq!(
+            cat.pinned_remote("s").unwrap(),
+            Some(Some("git@github.com:o/oxide-route.git".into()))
+        );
     }
 
     #[test]

@@ -197,6 +197,18 @@ pub struct SessionDetail {
     pub pod_history: Vec<String>,
     /// The last few transcript lines, raw.
     pub tail: Vec<String>,
+    /// The remote of the session's first checkpoint, which every later one
+    /// must keep for a restore to use it. `None` before any checkpoint.
+    #[serde(default)]
+    pub pinned_remote: Option<PinnedRemote>,
+}
+
+/// The remote a session's first checkpoint recorded (`None` inside: a repo
+/// with no remote). A restore refuses a newest checkpoint whose remote
+/// differs, so a later checkpoint cannot swap in another repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedRemote {
+    pub remote: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

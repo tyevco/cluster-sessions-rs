@@ -99,9 +99,30 @@ hc run --on k3s --label herdr-cluster/on=<pod> csess restore <id> --launch
 5. With `--launch`: `hc run claude --resume <id>` in that `cwd`. Through the
    in-pod `hc` shim, it stays on this pod.
 
-Limits: commits that were never pushed are not in checkpoints. The restore
-says so and saves the uncommitted diff aside. Restoring the same session
-twice is a no-op.
+Restoring the same session twice is a no-op.
+
+**A checkpoint is untrusted input.** It was written by whichever pod owned the
+session, so before anything runs:
+
+- `head_commit` must be a full hex commit id, `branch` a valid branch name
+  (also `git check-ref-format --branch`), and the remote `https://`,
+  `ssh://` or `user@host:path`: no local paths, `file:`, `ext::`, nothing
+  starting with `-`. The server refuses such checkpoints at upload too.
+  Every clone and fetch passes `--` before its arguments and
+  `-c protocol.file.allow=never -c protocol.ext.allow=never`.
+- The remote must be the one the session's **first** checkpoint recorded
+  (the server pins it); otherwise the restore is refused and says why.
+- The repo root must hold the session's `cwd`, be a clean absolute path
+  below an allowed root (`CSESS_RESTORE_ROOTS`, `:`-separated, default
+  `/workspace`; also after resolving symlinks), contain no dot-folder, and
+  not be or hold `$HOME` or Claude Code's config dir. Otherwise the working
+  tree is skipped (the transcript is still restored) with the reason.
+- The untracked-files archive only creates regular files and folders, mode
+  0644 or 0755: no symlinks, hard links or devices, nothing under any `.git`,
+  never through an existing symlink.
+- Decompression is capped: the diff at 200 MB, the untracked archive at
+  500 MB (and 200,000 entries), the bundle at 1 GB; downloads at their
+  upload caps, the transcript at 1 GB, each folder file at 256 MB.
 
 ## Retention and compaction
 
