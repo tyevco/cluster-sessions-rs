@@ -135,6 +135,27 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 );
 ";
 
+/// Files of a session's folder (subagent transcripts, tool output): each
+/// backed up like the transcript, with its own position and chunks.
+const FILES_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS session_files (
+    session_id   TEXT NOT NULL,
+    path         TEXT NOT NULL,
+    generation   INTEGER NOT NULL,
+    acked_offset INTEGER NOT NULL,
+    PRIMARY KEY (session_id, path)
+);
+CREATE TABLE IF NOT EXISTS file_chunks (
+    session_id   TEXT NOT NULL,
+    path         TEXT NOT NULL,
+    generation   INTEGER NOT NULL,
+    offset_start INTEGER NOT NULL,
+    offset_end   INTEGER NOT NULL,
+    blob_key     TEXT NOT NULL,
+    PRIMARY KEY (session_id, path, generation, offset_start)
+);
+";
+
 /// Columns added after the first release; each added when missing.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[("checkpoints", "bundle_key", "TEXT")];
 
@@ -163,6 +184,7 @@ impl Catalog {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(FILES_SCHEMA)?;
         for (table, column, ty) in ADDED_COLUMNS {
             let has: bool = conn.query_row(
                 &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
@@ -456,6 +478,97 @@ impl Catalog {
             )?;
         }
         Ok(stale.len())
+    }
+
+    pub fn file_offset(&self, session_id: &str, path: &str) -> Result<Option<BackupOffset>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT generation, acked_offset FROM session_files WHERE session_id = ?1 AND path = ?2",
+                params![session_id, path],
+                |r| Ok(BackupOffset { generation: r.get(0)?, acked_offset: r.get(1)? }),
+            )
+            .optional()?)
+    }
+
+    /// Records a stored chunk of a session-folder file. Re-checks placement
+    /// inside the transaction, like `commit_chunk`.
+    pub fn commit_file_chunk(
+        &mut self,
+        session_id: &str,
+        path: &str,
+        generation: u64,
+        start: u64,
+        end: u64,
+        blob_key: &str,
+    ) -> Result<BackupOffset> {
+        let tx = self.conn.transaction()?;
+        let current = tx
+            .query_row(
+                "SELECT generation, acked_offset FROM session_files WHERE session_id = ?1 AND path = ?2",
+                params![session_id, path],
+                |r| Ok(BackupOffset { generation: r.get(0)?, acked_offset: r.get(1)? }),
+            )
+            .optional()?;
+        match place_chunk(current, generation, start, end) {
+            Placement::Append => {}
+            Placement::Duplicate(o) => return Ok(o),
+            Placement::Conflict(o) => return Err(CatalogError::Conflict(o)),
+        }
+        tx.execute(
+            "INSERT INTO session_files (session_id, path, generation, acked_offset) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session_id, path) DO UPDATE SET generation = ?3, acked_offset = ?4",
+            params![session_id, path, generation, end],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO file_chunks (session_id, path, generation, offset_start, offset_end, blob_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![session_id, path, generation, start, end, blob_key],
+        )?;
+        tx.commit()?;
+        Ok(BackupOffset {
+            generation,
+            acked_offset: end,
+        })
+    }
+
+    /// A session's backed-up folder files, by path.
+    pub fn session_files(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<cluster_sessions_proto::SessionFile>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path, generation, acked_offset FROM session_files WHERE session_id = ?1 ORDER BY path",
+        )?;
+        let rows = stmt.query_map([session_id], |r| {
+            Ok(cluster_sessions_proto::SessionFile {
+                path: r.get(0)?,
+                generation: r.get(1)?,
+                len: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The stored chunks of one file's generation, in offset order.
+    pub fn file_chunks(
+        &self,
+        session_id: &str,
+        path: &str,
+        generation: u64,
+    ) -> Result<Vec<StoredChunk>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT offset_start, offset_end, blob_key FROM file_chunks
+             WHERE session_id = ?1 AND path = ?2 AND generation = ?3 ORDER BY offset_start",
+        )?;
+        let rows = stmt.query_map(params![session_id, path, generation], |r| {
+            Ok(StoredChunk {
+                offset_start: r.get(0)?,
+                offset_end: r.get(1)?,
+                blob_key: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Marks every active or idle session on `pod` crashed. Returns how many.

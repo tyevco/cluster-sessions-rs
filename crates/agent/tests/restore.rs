@@ -101,6 +101,13 @@ async fn world(unpushed_commit: bool) -> World {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{ID}.jsonl"));
     let cwd = work.to_str().unwrap();
+    // A subagent's transcript in the session's folder.
+    std::fs::create_dir_all(dir.join(ID).join("subagents")).unwrap();
+    std::fs::write(
+        dir.join(ID).join("subagents/agent-7.jsonl"),
+        b"{\"type\":\"user\",\"message\":{\"content\":\"sub\"}}\n",
+    )
+    .unwrap();
     let transcript = format!(
         "{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":\"add b\"}}}}\n\
          {{\"type\":\"assistant\",\"cwd\":\"{cwd}\",\"message\":{{\"model\":\"m\",\"content\":[{{\"type\":\"text\",\"text\":\"done\"}}]}}}}\n"
@@ -111,6 +118,7 @@ async fn world(unpushed_commit: bool) -> World {
     cfg.token = Some(TOKEN.into());
     let mut t = Tailer::new(cfg).unwrap();
     t.sync_path(&path).await.unwrap();
+    t.sync_all().await.unwrap();
     assert!(t.snapshot_now(&path).await.unwrap());
 
     World {
@@ -182,6 +190,23 @@ async fn rebuilds_the_tree_and_transcript_on_a_new_pod() {
     );
     assert_eq!(restored_transcript(&w), w.transcript);
     assert_ne!(w.old_cfg, w.new_cfg);
+    // The session's folder came back too.
+    let enc = cluster_sessions_proto::paths::encode_project_dir(w.work.to_str().unwrap());
+    let sub = w
+        .new_cfg
+        .join("projects")
+        .join(enc)
+        .join(ID)
+        .join("subagents/agent-7.jsonl");
+    assert!(std::fs::read_to_string(sub).unwrap().contains("\"sub\""));
+    assert!(
+        report
+            .steps
+            .iter()
+            .any(|s| s.contains("restored 1 file(s) of the session's folder")),
+        "{:#?}",
+        report.steps
+    );
 }
 
 #[tokio::test]

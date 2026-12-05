@@ -393,6 +393,41 @@ fn is_dirty(dir: &Path) -> anyhow::Result<bool> {
     Ok(!o.stdout.is_empty())
 }
 
+/// Writes one file of the session's folder (`<uuid>/<rel>`) next to the
+/// transcript, atomically. A file already there is kept as it is. Returns
+/// whether it was written.
+pub fn write_session_file(
+    config_dir: &Path,
+    cwd: &str,
+    id: &str,
+    rel: &str,
+    data: &[u8],
+) -> anyhow::Result<bool> {
+    let rel = cluster_sessions_proto::api::safe_session_path(rel)
+        .ok_or_else(|| anyhow::anyhow!("unsafe session file path {rel:?}"))?;
+    let path = config_dir
+        .join("projects")
+        .join(encode_project_dir(cwd))
+        .join(id)
+        .join(rel);
+    if path.exists() {
+        return Ok(false);
+    }
+    let dir = path.parent().expect("has a parent");
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(true)
+}
+
 /// Writes the transcript where Claude Code looks for it, atomically, keeping
 /// any existing one as a `.bak-<unix-time>`.
 fn write_transcript(
