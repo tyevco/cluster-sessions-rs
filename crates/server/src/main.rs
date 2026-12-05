@@ -22,8 +22,8 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&config.data_dir)?;
     let catalog = Catalog::open(&config.data_dir.join("catalog.sqlite3"))?;
     let store = blob_store::open(&config)?;
-    #[cfg_attr(not(feature = "k8s"), allow(unused_mut))]
     let mut state = AppState::new(config.token.clone(), catalog, store);
+    state.set_limits(config.limits());
     match config.auth_mode() {
         cluster_sessions_server::config::AuthMode::Shared => {
             tracing::info!("auth: shared token only (every caller is the operator)");
