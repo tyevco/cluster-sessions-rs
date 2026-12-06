@@ -116,7 +116,9 @@ see, and a prefix matching more than one is refused with the candidates.
    `<config>/projects/<encoded-cwd>/<id>.jsonl`; an existing one is kept as
    `.bak-<unix-time>`.
 5. With `--launch`: `hc run claude --resume <id>` in that `cwd`. Through the
-   in-pod `hc` shim, it stays on this pod.
+   in-pod `hc` shim, it stays on this pod. The terminal is named after the
+   session (its `/rename` title, else its agent name, both read from the
+   transcript), else `resume-<id8>`; `--name` overrides.
 
 Restoring the same session twice is a no-op.
 
@@ -262,7 +264,7 @@ The shared token is never put in worker pods.
 csess ls [--crashed] [--active] [--repo NAME] [--json]
 csess inspect <session-id>          # pods, cwd, git state, offset, last 5 turns
 csess snapshot [<session-id>]       # flush now
-csess restore <session-id> [--target-pod POD] [--no-git-patch] [--launch]
+csess restore <session-id> [--target-pod POD] [--no-git-patch] [--launch [--name NAME]]
               [--force] [--reassign-owner]   # these two: operator token only
 ```
 

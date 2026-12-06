@@ -232,6 +232,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // The owner slug of the pod that created the session (`NULL`: an
     // unowned pod, or a session from before owners existed).
     ("sessions", "owner_slug", "TEXT"),
+    // Claude Code's names for the session: `/rename` and its agent name.
+    ("sessions", "custom_title", "TEXT"),
+    ("sessions", "agent_name", "TEXT"),
 ];
 
 /// A checkpoint retention drops: session, taken_at, and its blob keys.
@@ -253,7 +256,8 @@ pub struct CheckpointBlobs {
 
 const RECORD_COLUMNS: &str = "session_id, pod_name, node_name, cwd, encoded_cwd, repo_remote, \
     branch, head_commit, COALESCE(title, first_prompt), model, message_count, status, \
-    generation, acked_offset, has_dirty_patch, created_at, last_active_at, owner_slug";
+    generation, acked_offset, has_dirty_patch, created_at, last_active_at, owner_slug, \
+    COALESCE(custom_title, agent_name)";
 
 impl Catalog {
     pub fn open(path: &Path) -> Result<Self> {
@@ -361,9 +365,12 @@ impl Catalog {
         tx.execute(
             "INSERT INTO sessions (session_id, pod_name, node_name, cwd, encoded_cwd, branch,
                  title, first_prompt, model, message_count, status, generation, acked_offset,
-                 created_at, last_active_at, owner_slug)
-             VALUES (?1, ?2, ?3, COALESCE(?4, ''), ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?13, ?14, ?15)
+                 created_at, last_active_at, owner_slug, custom_title, agent_name)
+             VALUES (?1, ?2, ?3, COALESCE(?4, ''), ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?13, ?14, ?15,
+                 ?16, ?17)
              ON CONFLICT(session_id) DO UPDATE SET
+                 custom_title = COALESCE(excluded.custom_title, custom_title),
+                 agent_name = COALESCE(excluded.agent_name, agent_name),
                  owner_slug = COALESCE(owner_slug, excluded.owner_slug),
                  node_name = COALESCE(excluded.node_name, node_name),
                  cwd = COALESCE(?4, cwd),
@@ -394,6 +401,8 @@ impl Catalog {
                 now,
                 active,
                 c.owner_slug,
+                m.custom_title,
+                m.agent_name,
             ],
         )?;
         tx.execute(
@@ -1149,6 +1158,7 @@ fn record_from_row(r: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         created_at: time(15)?,
         last_active_at: time(16)?,
         owner_slug: r.get(17)?,
+        name: r.get(18)?,
     })
 }
 
@@ -1219,6 +1229,38 @@ mod tests {
             owner_slug: None,
             now: Utc::now(),
         })
+    }
+
+    #[test]
+    fn a_session_is_named_by_its_rename_else_its_agent_name() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        let none = SessionMetaUpdate {
+            cwd: Some("/w/app".into()),
+            ..Default::default()
+        };
+        commit(&mut cat, "p0", 0, 0, 10, &none).unwrap();
+        assert_eq!(cat.get("s").unwrap().unwrap().name, None);
+        let agent = SessionMetaUpdate {
+            agent_name: Some("fix-the-build".into()),
+            ..Default::default()
+        };
+        commit(&mut cat, "p0", 0, 10, 20, &agent).unwrap();
+        assert_eq!(
+            cat.get("s").unwrap().unwrap().name.as_deref(),
+            Some("fix-the-build")
+        );
+        let renamed = SessionMetaUpdate {
+            custom_title: Some("build fixer".into()),
+            ..Default::default()
+        };
+        commit(&mut cat, "p0", 0, 20, 30, &renamed).unwrap();
+        // Later chunks that say nothing keep both.
+        commit(&mut cat, "p0", 0, 30, 40, &none).unwrap();
+        commit(&mut cat, "p0", 0, 40, 50, &agent).unwrap();
+        assert_eq!(
+            cat.get("s").unwrap().unwrap().name.as_deref(),
+            Some("build fixer")
+        );
     }
 
     #[test]

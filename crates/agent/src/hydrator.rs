@@ -97,6 +97,8 @@ pub struct RestoreReport {
     pub steps: Vec<String>,
     /// Where uncommitted work went when it could not be applied.
     pub recovery: Option<PathBuf>,
+    /// Claude Code's name for the session (`SessionRecord::name`).
+    pub session_name: Option<String>,
 }
 
 impl RestoreReport {
@@ -119,6 +121,7 @@ pub fn hydrate(
     );
     let mut report = RestoreReport {
         cwd: cwd.clone(),
+        session_name: input.record.name.clone(),
         ..Default::default()
     };
 
@@ -892,6 +895,7 @@ mod tests {
                 created_at: t,
                 last_active_at: t,
                 owner_slug: None,
+                name: None,
             },
             pinned_remote: Some(PinnedRemote {
                 remote: cp.repo_remote.clone(),
