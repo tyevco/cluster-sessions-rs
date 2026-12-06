@@ -195,6 +195,78 @@ pub struct SessionQuery {
     pub id_prefix: Option<String>,
 }
 
+/// How `GET /v1/usage` groups its rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsageGroup {
+    #[default]
+    Repo,
+    Model,
+    Session,
+}
+
+impl std::str::FromStr for UsageGroup {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "repo" => Ok(Self::Repo),
+            "model" => Ok(Self::Model),
+            "session" => Ok(Self::Session),
+            _ => Err(format!("{s:?}: group by repo, model or session")),
+        }
+    }
+}
+
+/// `GET /v1/usage`: Claude token usage summed over the stored transcripts
+/// (and subagent transcripts) of every session the caller may see.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageQuery {
+    /// Only replies at or after this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub by: UsageGroup,
+}
+
+/// One group's token usage. Each reply (`message.id`) counts once, however
+/// many lines and sessions it appears in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageRow {
+    /// The repo name, model or session id; `""` when unknown.
+    pub key: String,
+    /// With `by=session`: the session's name or summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub sessions: u64,
+    pub messages: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+}
+
+impl UsageRow {
+    /// Every token: input, output and both cache kinds.
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            + self.output_tokens
+            + self.cache_creation_input_tokens
+            + self.cache_read_input_tokens
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageReport {
+    pub by: UsageGroup,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Most tokens first.
+    pub rows: Vec<UsageRow>,
+    /// Over all rows (`key` is empty).
+    pub total: UsageRow,
+}
+
 /// `GET /v1/sessions/{id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionDetail {

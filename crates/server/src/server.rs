@@ -19,11 +19,11 @@ use cluster_sessions_proto::api::{
 };
 use cluster_sessions_proto::api::{decode_path_header, safe_session_path};
 use cluster_sessions_proto::paths::is_uuid;
-use cluster_sessions_proto::transcript::SessionMetaUpdate;
+use cluster_sessions_proto::transcript::{SessionMetaUpdate, usage_lines};
 use cluster_sessions_proto::{
     ChunkAck, DEFAULT_MAX_BUNDLE_BYTES, DEFAULT_MAX_PATCH_BYTES, DEFAULT_MAX_UNTRACKED_BYTES,
     GitCheckpoint, HandshakeRequest, HandshakeResponse, Heartbeat, SessionDetail, SessionFile,
-    SessionQuery, SessionRecord,
+    SessionQuery, SessionRecord, UsageGroup, UsageQuery, UsageReport, UsageRow,
 };
 use object_store::{ObjectStoreExt, PutPayload};
 use sha2::{Digest, Sha256};
@@ -165,6 +165,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/sessions/{id}/claim", post(claim_session))
         .route("/sessions/{id}/restore", post(not_implemented))
         .route("/owners/adopt", post(adopt_owner))
+        .route("/usage", get(usage))
         .layer(middleware::from_fn_with_state(state.clone(), require_token))
         // Outermost: also bounds token reviews.
         .layer(middleware::from_fn_with_state(
@@ -401,7 +402,7 @@ async fn upload_chunk(
     h.pod = acting_pod(&caller, &h.pod)?;
     let plain = verify_chunk(&body, &h)?;
     if let Some(path) = &h.file {
-        return upload_file_chunk(&state, &session_id, path, &h, body).await;
+        return upload_file_chunk(&state, &session_id, path, &h, body, &plain).await;
     }
 
     if h.offset_end > state.limits.max_generation_bytes {
@@ -450,7 +451,58 @@ async fn upload_chunk(
         owner_slug: owner_slug.as_deref(),
         now: Utc::now(),
     })?;
+    record_usage(&state, &session_id, &plain);
     Ok(Json(ChunkAck { offset }))
+}
+
+/// Records the token usage in a stored chunk. Best effort: the chunk is
+/// already committed, and a failure here only leaves its replies uncounted.
+fn record_usage(state: &AppState, session_id: &str, plain: &[u8]) {
+    let lines = usage_lines(plain);
+    if let Err(e) = state.catalog().record_usage(session_id, &lines) {
+        tracing::warn!(session = %session_id, error = %e, "recording usage failed");
+    }
+}
+
+/// `GET /v1/usage`: token usage over the sessions the caller may see (the
+/// same as `GET /v1/sessions` lists), grouped by repo, model or session.
+async fn usage(
+    State(state): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<UsageQuery>,
+) -> ApiResult<Json<UsageReport>> {
+    let slug = caller.pod().and_then(|p| state.worker_pods.owner_slug(p));
+    let view = caller.pod().map(|p| state.pod_view(p, &slug));
+    let rows = state.catalog().usage(&q, view)?;
+    let mut total = UsageRow::default();
+    for r in &rows {
+        total.messages += r.messages;
+        total.input_tokens += r.input_tokens;
+        total.output_tokens += r.output_tokens;
+        total.cache_creation_input_tokens += r.cache_creation_input_tokens;
+        total.cache_read_input_tokens += r.cache_read_input_tokens;
+    }
+    // Sessions are disjoint across rows except by model (one session can
+    // use several): count them by session there.
+    total.sessions = match q.by {
+        UsageGroup::Model => state
+            .catalog()
+            .usage(
+                &UsageQuery {
+                    by: UsageGroup::Session,
+                    ..q.clone()
+                },
+                view,
+            )?
+            .len() as u64,
+        _ => rows.iter().map(|r| r.sessions).sum(),
+    };
+    Ok(Json(UsageReport {
+        by: q.by,
+        since: q.since,
+        rows,
+        total,
+    }))
 }
 
 /// Refuses a write to a session another pod has (`403`, which tells the
@@ -584,6 +636,7 @@ async fn upload_file_chunk(
     path: &str,
     h: &ChunkHeaders,
     body: Bytes,
+    plain: &[u8],
 ) -> ApiResult<Json<ChunkAck>> {
     if h.offset_end > state.limits.max_generation_bytes {
         return Err(ApiError::TooLarge(format!(
@@ -620,6 +673,10 @@ async fn upload_file_chunk(
         h.offset_end,
         &key,
     )?;
+    // Subagent transcripts: their replies count too.
+    if path.ends_with(".jsonl") {
+        record_usage(state, session_id, plain);
+    }
     Ok(Json(ChunkAck { offset }))
 }
 
@@ -1140,6 +1197,58 @@ mod tests {
             .await
             .unwrap();
         (status, body)
+    }
+
+    #[tokio::test]
+    async fn usage_is_read_at_upload_and_once_from_older_backups() {
+        let st = state();
+        let app = router(st.clone());
+        let lines = concat!(
+            r#"{"type":"agent-name","agentName":"fix-it"}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-04T10:00:00Z","message":{"id":"m1","model":"opus","usage":{"input_tokens":3,"output_tokens":4}}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-04T10:00:00Z","message":{"id":"m1","model":"opus","usage":{"input_tokens":3,"output_tokens":4}}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-12-04T10:00:01Z","message":{"id":"m2","model":"haiku","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            "\n",
+        );
+        assert_eq!(
+            send(&app, chunk_req(0, 0, lines.as_bytes())).await.0,
+            StatusCode::OK
+        );
+        let usage = |app: Router, token: &'static str| async move {
+            let (status, body) = send(
+                &app,
+                axum::http::Request::get("/v1/usage?by=model")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            serde_json::from_slice::<UsageReport>(&body).unwrap()
+        };
+        let r = usage(app.clone(), "secret").await;
+        assert_eq!(r.total.messages, 2);
+        assert_eq!(r.total.sessions, 1);
+        assert_eq!((r.total.input_tokens, r.total.output_tokens), (4, 5));
+        // Another pod doesn't see this live session's usage.
+        assert_eq!(usage(app.clone(), "tok-w1").await.total.messages, 0);
+        assert_eq!(usage(app.clone(), "tok-w0").await.total.messages, 2);
+
+        // A backup from before usage was read at upload: read it once.
+        st.catalog().forget_scan(ID).unwrap();
+        assert_eq!(usage(app.clone(), "secret").await.total.messages, 0);
+        assert_eq!(crate::rescan::round(&st, 10).await.unwrap(), 1);
+        assert_eq!(crate::rescan::round(&st, 10).await.unwrap(), 0);
+        let r = usage(app.clone(), "secret").await;
+        assert_eq!(r.total.messages, 2);
+        assert_eq!((r.total.input_tokens, r.total.output_tokens), (4, 5));
+        assert_eq!(
+            st.catalog().get(ID).unwrap().unwrap().name.as_deref(),
+            Some("fix-it")
+        );
     }
 
     #[tokio::test]

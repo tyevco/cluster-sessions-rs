@@ -160,6 +160,22 @@ session, so before anything runs:
   500 MB (and 200,000 entries), the bundle at 1 GB; downloads at their
   upload caps, the transcript at 1 GB, each folder file at 256 MB.
 
+## Token usage
+
+`csess usage` (`GET /v1/usage?by=repo|model|session&since=<RFC 3339>`) sums
+Claude token usage (input, output, cache writes, cache reads) over the
+stored transcripts of every session the caller may see: the same sessions
+`csess ls` lists, so a pod sees its own and its owner's crashed or archived
+ones, and the operator sees all. Subagent sidechains and the subagent
+transcripts in a session's folder count too.
+
+The server reads `message.id`, `message.model` and `message.usage` from
+assistant lines as chunks arrive. Claude Code writes one line per content
+block of a reply, so a reply counts once per `message.id`, also across
+sessions (a forked session repeats its parent's replies). `--since` goes by
+the reply's own timestamp. Sessions backed up before this existed are read
+once from the blob store in the background (and get their names then).
+
 ## Retention and compaction
 
 Every 10 minutes, a non-active session's backup chunks are merged into one
@@ -207,6 +223,7 @@ Both go through the `object_store` crate, so there is one code path.
 | `POST /v1/sessions/{id}/checkpoint` | upload a git checkpoint |
 | `GET /v1/sessions` | `?status=crashed&repo=…&q=…&limit=50` |
 | `GET /v1/sessions/{id}` | details, checkpoint history, transcript tail |
+| `GET /v1/usage` | `?by=repo\|model\|session&since=…`: token usage of the visible sessions |
 | `POST /v1/sessions/{id}/claim` | the restoring pod takes the session over (`409` while live elsewhere, or onto another owner's pod without `reassign_owner`) |
 | `POST /v1/owners/adopt` | operator only: `{owner_slug, pod_name?}` gives sessions with no owner to that owner |
 | `POST /v1/sessions/{id}/restore` | not served: `csess restore` runs on the target pod |
@@ -282,6 +299,7 @@ csess snapshot [<session-id>]       # flush now
 csess restore <session-id> [--target-pod POD] [--no-git-patch] [--launch [--name NAME]]
               [--force] [--reassign-owner]   # these two: operator token only
 csess restore --crashed [--since 12h] [--launch] [--no-git-patch]
+csess usage [--since 7d] [--by repo|model|session] [--json]
 ```
 
 ## Layout (planned)

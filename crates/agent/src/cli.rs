@@ -88,6 +88,18 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Claude token usage summed over the stored transcripts (subagents
+    /// included) of every session you may see; each reply counts once.
+    Usage {
+        /// Only replies within this long (30m, 12h, 7d).
+        #[arg(long, value_parser = crate::bulk::parse_duration)]
+        since: Option<Duration>,
+        /// Group by repo, model or session.
+        #[arg(long, default_value = "repo")]
+        by: cluster_sessions_proto::UsageGroup,
+        #[arg(long)]
+        json: bool,
+    },
     /// Back up and checkpoint sessions on this pod now (e.g. from a preStop hook).
     Snapshot {
         /// A session id or prefix; left out, every session written to in the
@@ -180,6 +192,22 @@ pub async fn run(cmd: Command, client: &ClientArgs) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Snapshot { session_id } => snapshot(client, session_id.as_deref()).await,
+        Command::Usage { since, by, json } => {
+            let q = cluster_sessions_proto::UsageQuery {
+                since: since
+                    .map(|d| chrono::Duration::from_std(d).map(|d| Utc::now() - d))
+                    .transpose()?,
+                by,
+            };
+            let report: cluster_sessions_proto::UsageReport =
+                Api::new(client)?.get("/usage", &q).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_usage(&report));
+            }
+            Ok(())
+        }
         Command::Restore {
             session_id,
             crashed,
@@ -766,6 +794,98 @@ fn one_line(s: &str, max: usize) -> String {
     }
 }
 
+/// `1234` → `1.2k`, `5600000` → `5.6M`.
+fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{:.1}B", n as f64 / 1e9),
+    }
+}
+
+fn format_usage(r: &cluster_sessions_proto::UsageReport) -> String {
+    use cluster_sessions_proto::{UsageGroup, UsageRow};
+    if r.rows.is_empty() {
+        return "no usage recorded\n".into();
+    }
+    let by = match r.by {
+        UsageGroup::Repo => "REPO",
+        UsageGroup::Model => "MODEL",
+        UsageGroup::Session => "SESSION",
+    };
+    let row = |key: String, u: &UsageRow| -> [String; 8] {
+        [
+            key,
+            u.sessions.to_string(),
+            u.messages.to_string(),
+            tokens(u.input_tokens),
+            tokens(u.output_tokens),
+            tokens(u.cache_creation_input_tokens),
+            tokens(u.cache_read_input_tokens),
+            tokens(u.total_tokens()),
+        ]
+    };
+    let mut cells: Vec<[String; 8]> = r
+        .rows
+        .iter()
+        .map(|u| {
+            let key = match r.by {
+                UsageGroup::Session => match &u.label {
+                    Some(l) => format!("{}  {}", short(&u.key), one_line(l, 40)),
+                    None => short(&u.key).to_owned(),
+                },
+                _ if u.key.is_empty() => "-".into(),
+                _ => u.key.clone(),
+            };
+            row(key, u)
+        })
+        .collect();
+    cells.push(row("TOTAL".into(), &r.total));
+    let head = [
+        by,
+        "SESSIONS",
+        "REPLIES",
+        "INPUT",
+        "OUTPUT",
+        "CACHE-WRITE",
+        "CACHE-READ",
+        "TOTAL",
+    ];
+    let widths: Vec<usize> = (0..8)
+        .map(|i| {
+            cells
+                .iter()
+                .map(|c| c[i].chars().count())
+                .chain([head[i].len()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut out = String::new();
+    let mut line = |c: &[&str]| {
+        let mut l = String::new();
+        for (i, v) in c.iter().enumerate() {
+            let pad = widths[i].saturating_sub(v.chars().count());
+            if i == 0 {
+                l.push_str(v);
+                l.push_str(&" ".repeat(pad));
+            } else {
+                l.push_str("  ");
+                l.push_str(&" ".repeat(pad));
+                l.push_str(v);
+            }
+        }
+        out.push_str(l.trim_end());
+        out.push('\n');
+    };
+    line(&head);
+    for c in &cells {
+        line(&c.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    out
+}
+
 fn format_table(rows: &[SessionRecord], now: DateTime<Utc>) -> String {
     if rows.is_empty() {
         return "no sessions\n".into();
@@ -1038,6 +1158,42 @@ mod tests {
         assert!(parse(&["restore", "--crashed", "--launch", "--name", "x"]).is_err());
         assert!(parse(&["restore", "0d5c", "--name", "x"]).is_err());
         assert!(parse(&["restore", "--crashed", "--since", "soon"]).is_err());
+    }
+
+    #[test]
+    fn usage_table() {
+        use cluster_sessions_proto::{UsageGroup, UsageReport, UsageRow};
+        let row = |key: &str, label: Option<&str>, n: u64| UsageRow {
+            key: key.into(),
+            label: label.map(str::to_owned),
+            sessions: 1,
+            messages: 2,
+            input_tokens: n,
+            output_tokens: 1_500,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 2_000_000,
+        };
+        let r = UsageReport {
+            by: UsageGroup::Session,
+            since: None,
+            rows: vec![row(
+                "0d5c3f1e-7a7b-4c43-9a51-2b8f3c6d9e10",
+                Some("fix the build"),
+                12,
+            )],
+            total: row("", None, 12),
+        };
+        let t = format_usage(&r);
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines[0].starts_with("SESSION"), "{t}");
+        assert!(lines[1].starts_with("0d5c3f1e  fix the build"), "{t}");
+        assert!(lines[1].ends_with("2.0M"), "{t}");
+        assert!(lines[2].starts_with("TOTAL"), "{t}");
+        assert!(lines[2].contains("1.5k"), "{t}");
+        assert_eq!(tokens(999), "999");
+        assert_eq!(tokens(1_250_000_000), "1.2B");
+        let empty = UsageReport::default();
+        assert_eq!(format_usage(&empty), "no usage recorded\n");
     }
 
     #[test]
