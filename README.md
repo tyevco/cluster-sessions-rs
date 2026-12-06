@@ -49,6 +49,9 @@ herdr-cluster can re-run a command on another pod (`cluster.resume` with
   offset 0.
 - Also backs up the session's `<session-uuid>/` folder (subagent
   transcripts, tool output).
+- On SIGTERM it syncs every file once more (at most 15 s,
+  `CSESS_FINAL_SYNC_SECS`) and exits, well inside the pod's grace period.
+  The server stops on SIGTERM too, giving open requests 10 s.
 
 **Git checkpoints** (`git_snap.rs`)
 
