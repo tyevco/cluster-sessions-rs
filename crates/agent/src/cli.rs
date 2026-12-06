@@ -116,6 +116,10 @@ pub enum Command {
         /// Then start `claude --resume` in a new terminal on this pod (`hc run`).
         #[arg(long)]
         launch: bool,
+        /// The terminal's name with --launch. Default: the session's own name
+        /// (its `/rename` title, else its agent name), else `resume-<id>`.
+        #[arg(long, requires = "launch")]
+        name: Option<String>,
     },
 }
 
@@ -173,6 +177,7 @@ pub async fn run(cmd: Command, client: &ClientArgs) -> anyhow::Result<()> {
             force,
             reassign_owner,
             launch,
+            name,
         } => {
             restore(
                 client,
@@ -181,7 +186,7 @@ pub async fn run(cmd: Command, client: &ClientArgs) -> anyhow::Result<()> {
                 no_git_patch,
                 force,
                 reassign_owner,
-                launch,
+                launch.then_some(name),
             )
             .await
         }
@@ -240,6 +245,7 @@ async fn snapshot(client: &ClientArgs, prefix: Option<&str>) -> anyhow::Result<(
 }
 
 /// `csess restore`: runs on the pod the session should come back on.
+/// `launch`: start it, in a terminal of that name if one is given.
 async fn restore(
     client: &ClientArgs,
     prefix: &str,
@@ -247,7 +253,7 @@ async fn restore(
     no_git_patch: bool,
     force: bool,
     reassign_owner: bool,
-    launch: bool,
+    launch: Option<Option<String>>,
 ) -> anyhow::Result<()> {
     let here = client.pod_name().unwrap_or_default();
     if let Some(t) = target_pod {
@@ -280,36 +286,111 @@ async fn restore(
     for s in &report.steps {
         println!("  {s}");
     }
-    let resume = format!(
-        "cd {} && claude --resume {id}",
-        shell_quote(&report.cwd.to_string_lossy())
-    );
-    if launch {
-        let out = std::process::Command::new("hc")
-            .args([
-                "run",
-                "--bg",
-                // `csess restore --launch` is usually itself started with
-                // `hc run`: without this the resumed agent gets SIGHUP the
-                // moment this command exits.
-                "--outlive-parent",
-                "--name",
-                &format!("resume-{}", short(&id)),
-                "--cwd",
-            ])
-            .arg(&report.cwd)
-            .args(["claude", "--resume", &id])
-            .output()?;
-        anyhow::ensure!(
-            out.status.success(),
-            "hc run failed: {}\nstart it yourself: {resume}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        println!("started: {}", String::from_utf8_lossy(&out.stdout).trim());
-    } else {
-        println!("resume it with:\n  {resume}");
+    let resume = resume_command(&report.cwd, &id);
+    match launch {
+        Some(name) => {
+            let name = name.unwrap_or_else(|| terminal_name(report.session_name.as_deref(), &id));
+            match start_resumed(&report.cwd, &id, &name) {
+                Ok(started) => println!("started: {started}"),
+                Err(e) => anyhow::bail!("{e}\nstart it yourself: {resume}"),
+            }
+        }
+        None => println!("resume it with:\n  {resume}"),
     }
     Ok(())
+}
+
+fn resume_command(cwd: &std::path::Path, id: &str) -> String {
+    format!(
+        "cd {} && claude --resume {id}",
+        shell_quote(&cwd.to_string_lossy())
+    )
+}
+
+/// Longest terminal name `csess restore` gives.
+const MAX_TERMINAL_NAME: usize = 48;
+
+/// The terminal name for a resumed session: Claude Code's name for it,
+/// made safe (letters, digits, `.`, `_` and `-`; other runs become one
+/// `-`), else `resume-<id8>`.
+pub fn terminal_name(session_name: Option<&str>, id: &str) -> String {
+    let mut out = String::new();
+    for c in session_name.unwrap_or_default().trim().chars() {
+        if c.is_ascii_alphanumeric() || "._-".contains(c) {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= MAX_TERMINAL_NAME {
+            break;
+        }
+    }
+    let out = out.trim_matches(|c| c == '-' || c == '.');
+    if out.is_empty() {
+        format!("resume-{}", short(id))
+    } else {
+        out.to_owned()
+    }
+}
+
+/// Why `hc run` did not start a resumed session.
+#[derive(Debug)]
+pub enum LaunchError {
+    /// herdr-cluster refused: the owner is at their session quota, or no
+    /// worker has room. Starting more now would fail the same way.
+    Quota(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Quota(m) => write!(f, "herdr-cluster is at quota or capacity: {m}"),
+            Self::Failed(m) => write!(f, "hc run failed: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+/// Whether an `hc run` error is herdr-cluster's quota (`kind: "quota"`:
+/// "... at most N (finish or kill one first)") or capacity
+/// (`reason: "capacity"`: "cluster at capacity: ...") answer.
+pub fn is_quota_error(stderr: &str) -> bool {
+    let e = stderr.to_ascii_lowercase();
+    e.contains("quota")
+        || e.contains("capacity")
+        || (e.contains("at most") && e.contains("session"))
+}
+
+/// `hc run claude --resume <id>` in a background terminal named `name`,
+/// in `cwd`. Returns what hc printed (the terminal's address).
+pub fn start_resumed(cwd: &std::path::Path, id: &str, name: &str) -> Result<String, LaunchError> {
+    let out = std::process::Command::new("hc")
+        .args([
+            "run",
+            "--bg",
+            // `csess restore --launch` is usually itself started with
+            // `hc run`: without this the resumed agent gets SIGHUP the
+            // moment this command exits.
+            "--outlive-parent",
+            "--name",
+            name,
+            "--cwd",
+        ])
+        .arg(cwd)
+        .args(["claude", "--resume", id])
+        .output()
+        .map_err(|e| LaunchError::Failed(format!("running hc: {e}")))?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    Err(if is_quota_error(&err) {
+        LaunchError::Quota(err)
+    } else {
+        LaunchError::Failed(err)
+    })
 }
 
 /// Fetches a session from the server and rebuilds it under `config_dir`
@@ -741,6 +822,9 @@ fn format_detail(d: &SessionDetail, now: DateTime<Utc>) -> String {
         "summary",
         one_line(r.summary.as_deref().unwrap_or("-"), 100),
     );
+    if let Some(n) = &r.name {
+        kv("name", one_line(n, 100));
+    }
     kv("cwd", r.cwd.clone());
     kv(
         "pod",
@@ -857,7 +941,35 @@ mod tests {
             created_at: t,
             last_active_at: t,
             owner_slug: None,
+            name: None,
         }
+    }
+
+    #[test]
+    fn terminal_names_come_from_the_session() {
+        let id = "0d5c3f1e-7a7b-4c43-9a51-2b8f3c6d9e10";
+        assert_eq!(terminal_name(Some("fix-the-build"), id), "fix-the-build");
+        assert_eq!(
+            terminal_name(Some("  Build fixer: v2! "), id),
+            "Build-fixer-v2"
+        );
+        assert_eq!(terminal_name(Some("--../--"), id), "resume-0d5c3f1e");
+        assert_eq!(terminal_name(Some(""), id), "resume-0d5c3f1e");
+        assert_eq!(terminal_name(None, id), "resume-0d5c3f1e");
+        let long = "x".repeat(200);
+        assert_eq!(terminal_name(Some(&long), id).len(), MAX_TERMINAL_NAME);
+    }
+
+    #[test]
+    fn quota_answers_are_recognised() {
+        assert!(is_quota_error(
+            "error: alice has 4 live and 0 starting sessions; at most 4 (finish or kill one first)"
+        ));
+        assert!(is_quota_error(
+            "error: cluster at capacity: no worker has room"
+        ));
+        assert!(is_quota_error("{\"kind\":\"quota\"}"));
+        assert!(!is_quota_error("error: no such directory /workspace/app"));
     }
 
     #[test]

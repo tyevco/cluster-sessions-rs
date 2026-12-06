@@ -10,6 +10,8 @@
 //! | `user` | `message.content` (first prompt, as a fallback summary) |
 //! | `assistant` | `message.model` |
 //! | `ai-title` | `aiTitle` |
+//! | `custom-title` | `customTitle` (the user's `/rename`) |
+//! | `agent-name` | `agentName` |
 //!
 //! Every other line, and any line that does not parse, is skipped: the
 //! format changes between builds, and backup must never stop on it.
@@ -36,6 +38,12 @@ pub struct SessionMetaUpdate {
     pub git_branch: Option<String>,
     /// Claude Code's generated title.
     pub title: Option<String>,
+    /// The title the user gave the session (`/rename`).
+    #[serde(default)]
+    pub custom_title: Option<String>,
+    /// The session's agent name (a slug like `fix-the-build`).
+    #[serde(default)]
+    pub agent_name: Option<String>,
     /// The first user prompt, when no title has been seen yet.
     pub first_prompt: Option<String>,
     pub model: Option<String>,
@@ -67,6 +75,18 @@ impl SessionMetaUpdate {
             Some("ai-title") => {
                 if let Some(t) = str_field("aiTitle") {
                     self.title = Some(t);
+                }
+                return;
+            }
+            Some("custom-title") => {
+                if let Some(t) = str_field("customTitle").filter(|t| !t.trim().is_empty()) {
+                    self.custom_title = Some(t);
+                }
+                return;
+            }
+            Some("agent-name") => {
+                if let Some(t) = str_field("agentName").filter(|t| !t.trim().is_empty()) {
+                    self.agent_name = Some(t);
                 }
                 return;
             }
@@ -154,6 +174,12 @@ mod tests {
             "\n",
             r#"{"type":"ai-title","aiTitle":"Fix the build","sessionId":"s"}"#,
             "\n",
+            r#"{"type":"agent-name","agentName":"fix-the-build","sessionId":"s"}"#,
+            "\n",
+            r#"{"type":"custom-title","customTitle":"build fixer","sessionId":"s"}"#,
+            "\n",
+            r#"{"type":"custom-title","customTitle":"  ","sessionId":"s"}"#,
+            "\n",
         );
         let mut m = SessionMetaUpdate::default();
         m.observe_chunk(lines.as_bytes());
@@ -162,6 +188,8 @@ mod tests {
         assert_eq!(m.git_branch.as_deref(), Some("fix"));
         assert_eq!(m.first_prompt.as_deref(), Some("fix the build"));
         assert_eq!(m.title.as_deref(), Some("Fix the build"));
+        assert_eq!(m.agent_name.as_deref(), Some("fix-the-build"));
+        assert_eq!(m.custom_title.as_deref(), Some("build fixer"));
         assert_eq!(m.model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(m.messages_added, 3);
         assert!(m.last_timestamp.is_some());
