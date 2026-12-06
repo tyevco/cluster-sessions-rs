@@ -11,4 +11,5 @@ pub mod compaction;
 pub mod config;
 pub mod retention;
 pub mod server;
+pub mod shutdown;
 pub mod watcher;

@@ -5,6 +5,7 @@ use cluster_sessions_server::blob_store;
 use cluster_sessions_server::catalog::Catalog;
 use cluster_sessions_server::config::Config;
 use cluster_sessions_server::server::{AppState, router};
+use cluster_sessions_server::shutdown;
 use cluster_sessions_server::watcher;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
@@ -95,10 +96,8 @@ async fn main() -> anyhow::Result<()> {
     }
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(addr = %config.listen, storage = ?config.storage, "listening");
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    // SIGTERM as well as Ctrl-C: the server is PID 1, where an unhandled
+    // SIGTERM is ignored and the pod waits out its grace period.
+    shutdown::serve(listener, router(state), shutdown::signal(), shutdown::DRAIN).await?;
     Ok(())
 }

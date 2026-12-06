@@ -49,6 +49,9 @@ pub struct TailerConfig {
     pub checkpoint_every: Duration,
     /// How often the daemon tells the server this pod is alive.
     pub heartbeat_every: Duration,
+    /// How long the last sync on shutdown may take (well under the pod's
+    /// termination grace period).
+    pub final_sync_timeout: Duration,
     pub limits: Limits,
 }
 
@@ -66,6 +69,7 @@ impl TailerConfig {
             rescan_every: Duration::from_secs(30),
             checkpoint_every: Duration::from_secs(300),
             heartbeat_every: Duration::from_secs(5),
+            final_sync_timeout: Duration::from_secs(15),
             limits: Limits::default(),
         }
     }
@@ -462,8 +466,20 @@ impl Tailer {
 
     /// Runs until the task is dropped: watches `projects/` and syncs changed
     /// transcripts after `debounce`, plus a full rescan every `rescan_every`.
-    pub async fn run(mut self) -> anyhow::Result<()> {
+    pub async fn run(self) -> anyhow::Result<()> {
+        self.run_until(std::future::pending()).await
+    }
+
+    /// [`Tailer::run`] until `stop` resolves, then one last sync of every
+    /// file (at most `final_sync_timeout`) so a pod being terminated loses
+    /// nothing written since the last debounce. Stopped before the server
+    /// ever answered, there is nothing to sync against: it returns at once.
+    pub async fn run_until(
+        mut self,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> anyhow::Result<()> {
         use notify::{RecursiveMode, Watcher};
+        tokio::pin!(stop);
 
         let projects = self.projects_dir();
         std::fs::create_dir_all(&projects)
@@ -494,7 +510,13 @@ impl Tailer {
         ));
         let _stop_beats = AbortOnDrop(beats);
 
-        self.handshake_until_ok().await;
+        tokio::select! {
+            () = self.handshake_until_ok() => {}
+            () = &mut stop => {
+                tracing::info!("stopped before the first handshake");
+                return Ok(());
+            }
+        }
         self.sync_all().await?;
 
         let mut pending: HashSet<PathBuf> = HashSet::new();
@@ -523,7 +545,21 @@ impl Tailer {
                         tracing::warn!(error = %e, "rescan failed");
                     }
                 }
+                () = &mut stop => {
+                    self.final_sync().await;
+                    return Ok(());
+                }
             }
+        }
+    }
+
+    /// The shutdown sync: everything, bounded by `final_sync_timeout`.
+    async fn final_sync(&mut self) {
+        let limit = self.cfg.final_sync_timeout;
+        match tokio::time::timeout(limit, self.sync_all()).await {
+            Ok(Ok(())) => tracing::info!("final sync done"),
+            Ok(Err(e)) => tracing::warn!(error = %e, "final sync failed"),
+            Err(_) => tracing::warn!(?limit, "final sync timed out"),
         }
     }
 
