@@ -99,7 +99,17 @@ pub enum Command {
     /// `hc run --on k3s --label herdr-cluster/on=<pod> csess restore <id>`.
     Restore {
         /// A session id, or a unique prefix of one.
-        session_id: String,
+        #[arg(required_unless_present = "crashed")]
+        session_id: Option<String>,
+        /// Instead of one session: every crashed session this pod may
+        /// restore (its own, and its owner's), newest first. With
+        /// --launch it stops at herdr-cluster's session quota; run it
+        /// again later to go on.
+        #[arg(long, conflicts_with_all = ["session_id", "force", "name"])]
+        crashed: bool,
+        /// With --crashed: only sessions active within this long (30m, 12h, 7d).
+        #[arg(long, conflicts_with = "session_id", value_parser = crate::bulk::parse_duration)]
+        since: Option<Duration>,
         /// Refuse unless this is the pod's name (a guard for scripts).
         #[arg(long)]
         target_pod: Option<String>,
@@ -172,6 +182,8 @@ pub async fn run(cmd: Command, client: &ClientArgs) -> anyhow::Result<()> {
         Command::Snapshot { session_id } => snapshot(client, session_id.as_deref()).await,
         Command::Restore {
             session_id,
+            crashed,
+            since,
             target_pod,
             no_git_patch,
             force,
@@ -179,6 +191,18 @@ pub async fn run(cmd: Command, client: &ClientArgs) -> anyhow::Result<()> {
             launch,
             name,
         } => {
+            if crashed {
+                return restore_all_crashed(
+                    client,
+                    target_pod.as_deref(),
+                    since,
+                    no_git_patch,
+                    reassign_owner,
+                    launch,
+                )
+                .await;
+            }
+            let session_id = session_id.expect("clap requires it without --crashed");
             restore(
                 client,
                 &session_id,
@@ -298,6 +322,93 @@ async fn restore(
         None => println!("resume it with:\n  {resume}"),
     }
     Ok(())
+}
+
+/// `csess restore --crashed`.
+async fn restore_all_crashed(
+    client: &ClientArgs,
+    target_pod: Option<&str>,
+    since: Option<Duration>,
+    no_git_patch: bool,
+    reassign_owner: bool,
+    launch: bool,
+) -> anyhow::Result<()> {
+    let here = client.pod_name().unwrap_or_default();
+    if let Some(t) = target_pod {
+        anyhow::ensure!(t == here, "this is pod {here:?}, not {t:?}");
+    }
+    let config_dir = crate::claude_config_dir()?;
+    let opts = crate::hydrator::RestoreOptions {
+        reassign_owner,
+        ..crate::hydrator::RestoreOptions::from_env(no_git_patch)
+    };
+    let launcher = crate::bulk::HcLauncher;
+    let r = crate::bulk::restore_crashed(
+        client,
+        &here,
+        &config_dir,
+        &opts,
+        since,
+        launch.then_some(&launcher as &dyn crate::bulk::Launcher),
+        Utc::now(),
+    )
+    .await?;
+    print!("{}", format_bulk(&r, launch));
+    if let Some(m) = &r.stopped {
+        anyhow::bail!(
+            "stopped: herdr-cluster is at quota or capacity ({m}); {} crashed session(s) not \
+             restored yet. Run `csess restore --crashed --launch` again when there is room",
+            r.left
+        );
+    }
+    anyhow::ensure!(r.failed.is_empty(), "{} session(s) failed", r.failed.len());
+    Ok(())
+}
+
+fn format_bulk(r: &crate::bulk::BulkReport, launch: bool) -> String {
+    let mut out = String::new();
+    if r.found == 0 && r.started.is_empty() {
+        out.push_str("no crashed sessions to restore\n");
+    }
+    for p in &r.restored {
+        out.push_str(&format!("restored {}  {}\n", short(&p.id), p.name));
+        if !launch {
+            out.push_str(&format!("  resume: {}\n", resume_command(&p.cwd, &p.id)));
+        }
+    }
+    for (id, how) in &r.started {
+        out.push_str(&format!("started  {}  {how}\n", short(id)));
+    }
+    for (id, e) in &r.failed {
+        out.push_str(&format!("failed   {}  {}\n", short(id), one_line(e, 200)));
+    }
+    if !r.pending.is_empty() {
+        out.push_str(&format!(
+            "{} restored session(s) wait to be started{}:\n",
+            r.pending.len(),
+            if launch {
+                " when there is room"
+            } else {
+                " (rerun with --launch)"
+            }
+        ));
+        for p in &r.pending {
+            out.push_str(&format!("  {}\n", resume_command(&p.cwd, &p.id)));
+        }
+    }
+    out.push_str(&format!(
+        "{} found, {} restored, {} started, {} failed{}\n",
+        r.found,
+        r.restored.len(),
+        r.started.len(),
+        r.failed.len(),
+        if r.left > 0 {
+            format!(", {} left for later", r.left)
+        } else {
+            String::new()
+        }
+    ));
+    out
 }
 
 fn resume_command(cwd: &std::path::Path, id: &str) -> String {
@@ -540,7 +651,7 @@ fn shell_quote(s: &str) -> String {
 }
 
 /// A small client for the server's query endpoints.
-struct Api {
+pub(crate) struct Api {
     http: reqwest::Client,
     base: String,
     token: Option<String>,
@@ -548,7 +659,7 @@ struct Api {
 }
 
 impl Api {
-    fn new(c: &ClientArgs) -> anyhow::Result<Self> {
+    pub(crate) fn new(c: &ClientArgs) -> anyhow::Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
@@ -639,7 +750,7 @@ impl Api {
         Ok(resp.json().await?)
     }
 
-    async fn list(&self, q: &SessionQuery) -> anyhow::Result<Vec<SessionRecord>> {
+    pub(crate) async fn list(&self, q: &SessionQuery) -> anyhow::Result<Vec<SessionRecord>> {
         self.get("/sessions", q).await
     }
 
@@ -943,6 +1054,48 @@ mod tests {
             owner_slug: None,
             name: None,
         }
+    }
+
+    #[derive(clap::Parser, Debug)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: Command,
+    }
+
+    fn parse(args: &[&str]) -> Result<Command, clap::Error> {
+        use clap::Parser;
+        TestCli::try_parse_from(std::iter::once("csess").chain(args.iter().copied())).map(|c| c.cmd)
+    }
+
+    #[test]
+    fn restore_takes_one_id_or_crashed() {
+        use clap::CommandFactory;
+        TestCli::command().debug_assert();
+        assert!(matches!(
+            parse(&["restore", "0d5c"]).unwrap(),
+            Command::Restore {
+                session_id: Some(_),
+                crashed: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["restore", "--crashed", "--since", "2h", "--launch"]).unwrap(),
+            Command::Restore { session_id: None, crashed: true, since: Some(d), launch: true, .. }
+                if d == Duration::from_secs(7200)
+        ));
+        assert!(matches!(
+            parse(&["restore", "0d5c", "--launch", "--name", "fix"]).unwrap(),
+            Command::Restore { name: Some(n), .. } if n == "fix"
+        ));
+        // Neither, both, or flags that make no sense together.
+        assert!(parse(&["restore"]).is_err());
+        assert!(parse(&["restore", "0d5c", "--crashed"]).is_err());
+        assert!(parse(&["restore", "0d5c", "--since", "2h"]).is_err());
+        assert!(parse(&["restore", "--crashed", "--force"]).is_err());
+        assert!(parse(&["restore", "--crashed", "--launch", "--name", "x"]).is_err());
+        assert!(parse(&["restore", "0d5c", "--name", "x"]).is_err());
+        assert!(parse(&["restore", "--crashed", "--since", "soon"]).is_err());
     }
 
     #[test]

@@ -122,6 +122,16 @@ see, and a prefix matching more than one is refused with the candidates.
 
 Restoring the same session twice is a no-op.
 
+**Everything at once:** `csess restore --crashed [--since 12h] [--launch]`
+restores every crashed session this pod may restore (its own, and its
+owner's), newest first. It is idempotent: a restored session belongs to
+this pod and is no longer crashed, so a second run skips it. With
+`--launch`, when herdr-cluster answers that the owner is at their session
+quota or the cluster is at capacity, it stops: the session it had just
+restored is kept in `<claude config>/csess/pending-launch.json` and the rest
+stay crashed. The next `--launch` run starts the waiting ones first, then
+goes on. It exits non-zero when it stopped or a session failed.
+
 **A checkpoint is untrusted input.** It was written by whichever pod owned the
 session, so before anything runs:
 
@@ -266,6 +276,7 @@ csess inspect <session-id>          # pods, cwd, git state, offset, last 5 turns
 csess snapshot [<session-id>]       # flush now
 csess restore <session-id> [--target-pod POD] [--no-git-patch] [--launch [--name NAME]]
               [--force] [--reassign-owner]   # these two: operator token only
+csess restore --crashed [--since 12h] [--launch] [--no-git-patch]
 ```
 
 ## Layout (planned)
