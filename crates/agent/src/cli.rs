@@ -464,22 +464,89 @@ impl std::fmt::Display for LaunchError {
 
 impl std::error::Error for LaunchError {}
 
-/// Whether an `hc run` error is herdr-cluster's quota (`kind: "quota"`:
-/// "... at most N (finish or kill one first)") or capacity
-/// (`reason: "capacity"`: "cluster at capacity: ...") answer.
-pub fn is_quota_error(stderr: &str) -> bool {
+/// Classifies a failed `hc run --json`. herdr-cluster answers with a
+/// structured error, printed either as `{"error":{"kind":..,"message":..}}`
+/// or in the JSON-RPC shape `{"error":{"code":..,"message":..,"data":{"kind":..,"reason":..}}}`:
+///
+/// | kind | reason | means | here |
+/// |---|---|---|---|
+/// | `quota` | | the owner is at their session quota | [`LaunchError::Quota`] |
+/// | `unavailable` | `capacity` | no worker had room | [`LaunchError::Quota`] |
+/// | `at_capacity` | | the agent link is full | [`LaunchError::Quota`] |
+/// | `unavailable` | `offline` | the pod is gone | [`LaunchError::Failed`] |
+///
+/// Output with no JSON error in it (an older hc) falls back to matching
+/// the message text.
+pub fn classify_hc_error(stdout: &str, stderr: &str) -> LaunchError {
+    for text in [stderr, stdout] {
+        if let Some((kind, reason, message)) = json_error(text) {
+            let msg = match (&reason, message) {
+                (_, Some(m)) => m,
+                (Some(r), None) => format!("{kind} ({r})"),
+                (None, None) => kind.clone(),
+            };
+            let quota = matches!(
+                (kind.as_str(), reason.as_deref()),
+                ("quota" | "at_capacity", _) | ("unavailable", Some("capacity"))
+            );
+            return if quota {
+                LaunchError::Quota(msg)
+            } else {
+                LaunchError::Failed(format!(
+                    "{msg} [{kind}{}]",
+                    reason.map(|r| format!("/{r}")).unwrap_or_default()
+                ))
+            };
+        }
+    }
+    let err = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    }
+    .to_owned();
+    if is_quota_text(&err) {
+        LaunchError::Quota(err)
+    } else {
+        LaunchError::Failed(err)
+    }
+}
+
+/// `(kind, reason, message)` of the first JSON error object in `text`
+/// (the whole text, or one of its lines).
+fn json_error(text: &str) -> Option<(String, Option<String>, Option<String>)> {
+    use serde_json::Value;
+    let parse = |t: &str| serde_json::from_str::<Value>(t.trim()).ok();
+    let v = parse(text).or_else(|| text.lines().find_map(|l| parse(l).filter(Value::is_object)))?;
+    let err = v.get("error").unwrap_or(&v);
+    let field = |k: &str| {
+        err.get(k)
+            .or_else(|| err.get("data").and_then(|d| d.get(k)))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let kind = field("kind")?;
+    Some((kind, field("reason"), field("message")))
+}
+
+/// Last resort for output that is not JSON: herdr-cluster's quota
+/// ("... at most N (finish or kill one first)") and capacity ("cluster at
+/// capacity: ...") messages.
+fn is_quota_text(stderr: &str) -> bool {
     let e = stderr.to_ascii_lowercase();
     e.contains("quota")
         || e.contains("capacity")
         || (e.contains("at most") && e.contains("session"))
 }
 
-/// `hc run claude --resume <id>` in a background terminal named `name`,
-/// in `cwd`. Returns what hc printed (the terminal's address).
+/// `hc run --json claude --resume <id>` in a background terminal named
+/// `name`, in `cwd`. Returns what hc printed (the terminal's address when
+/// the JSON names one).
 pub fn start_resumed(cwd: &std::path::Path, id: &str, name: &str) -> Result<String, LaunchError> {
     let out = std::process::Command::new("hc")
         .args([
             "run",
+            "--json",
             "--bg",
             // `csess restore --launch` is usually itself started with
             // `hc run`: without this the resumed agent gets SIGHUP the
@@ -493,15 +560,25 @@ pub fn start_resumed(cwd: &std::path::Path, id: &str, name: &str) -> Result<Stri
         .args(["claude", "--resume", id])
         .output()
         .map_err(|e| LaunchError::Failed(format!("running hc: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+        return Ok(started_address(&stdout));
     }
-    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-    Err(if is_quota_error(&err) {
-        LaunchError::Quota(err)
-    } else {
-        LaunchError::Failed(err)
-    })
+    Err(classify_hc_error(&stdout, &stderr))
+}
+
+/// The terminal `hc run --json` reports, else its output as is.
+fn started_address(stdout: &str) -> String {
+    let v: Option<serde_json::Value> = serde_json::from_str(stdout.trim()).ok();
+    v.as_ref()
+        .and_then(|v| v.get("result").unwrap_or(v).as_object().cloned())
+        .and_then(|o| {
+            ["address", "terminal", "id"]
+                .iter()
+                .find_map(|k| o.get(*k).and_then(|x| x.as_str()).map(str::to_owned))
+        })
+        .unwrap_or_else(|| stdout.trim().to_owned())
 }
 
 /// Fetches a session from the server and rebuilds it under `config_dir`
@@ -1113,16 +1190,80 @@ mod tests {
         assert_eq!(terminal_name(Some(&long), id).len(), MAX_TERMINAL_NAME);
     }
 
+    fn is_quota(e: LaunchError) -> bool {
+        matches!(e, LaunchError::Quota(_))
+    }
+
     #[test]
-    fn quota_answers_are_recognised() {
-        assert!(is_quota_error(
+    fn hc_errors_are_classified_by_kind() {
+        // Each kind, in both shapes hc prints.
+        let quota = r#"{"error":{"kind":"quota","message":"alice has 4 live and 0 starting sessions; at most 4"}}"#;
+        let e = classify_hc_error("", quota);
+        assert!(
+            matches!(&e, LaunchError::Quota(m) if m.contains("at most 4")),
+            "{e}"
+        );
+        let rpc_quota = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"at most 4","data":{"kind":"quota"}}}"#;
+        assert!(is_quota(classify_hc_error(rpc_quota, "")));
+
+        let capacity = r#"{"error":{"kind":"unavailable","reason":"capacity","message":"cluster at capacity: no worker"}}"#;
+        assert!(is_quota(classify_hc_error("", capacity)));
+        let rpc_capacity = r#"{"error":{"code":-32000,"message":"cluster at capacity","data":{"kind":"unavailable","reason":"capacity"}}}"#;
+        assert!(is_quota(classify_hc_error("", rpc_capacity)));
+
+        let link = r#"{"error":{"kind":"at_capacity","message":"agent link full"}}"#;
+        assert!(is_quota(classify_hc_error("", link)));
+        let rpc_link = r#"{"error":{"code":-32000,"message":"agent link full","data":{"kind":"at_capacity"}}}"#;
+        assert!(is_quota(classify_hc_error("", rpc_link)));
+
+        // A gone pod is a failure, not a reason to stop: not quota, even
+        // though its message says "capacity".
+        let offline = r#"{"error":{"kind":"unavailable","reason":"offline","message":"pod herdr-worker-3 at capacity? no: offline"}}"#;
+        let e = classify_hc_error("", offline);
+        assert!(
+            matches!(&e, LaunchError::Failed(m) if m.contains("unavailable/offline")),
+            "{e}"
+        );
+        let rpc_offline = r#"{"error":{"code":-32000,"message":"gone","data":{"kind":"unavailable","reason":"offline"}}}"#;
+        assert!(!is_quota(classify_hc_error("", rpc_offline)));
+        // Another unavailable reason, or another kind: a failure.
+        assert!(!is_quota(classify_hc_error(
+            "",
+            r#"{"error":{"kind":"unavailable","message":"no fleet"}}"#
+        )));
+        assert!(!is_quota(classify_hc_error(
+            "",
+            r#"{"error":{"kind":"bad_request","message":"quota"}}"#
+        )));
+        // JSON after a log line on stderr.
+        assert!(is_quota(classify_hc_error(
+            "",
+            &format!("warn: slow\n{quota}")
+        )));
+
+        // Not JSON (an older hc): the message text, as a last resort.
+        assert!(is_quota(classify_hc_error(
+            "",
             "error: alice has 4 live and 0 starting sessions; at most 4 (finish or kill one first)"
-        ));
-        assert!(is_quota_error(
+        )));
+        assert!(is_quota(classify_hc_error(
+            "",
             "error: cluster at capacity: no worker has room"
-        ));
-        assert!(is_quota_error("{\"kind\":\"quota\"}"));
-        assert!(!is_quota_error("error: no such directory /workspace/app"));
+        )));
+        assert!(!is_quota(classify_hc_error(
+            "",
+            "error: no such directory /workspace/app"
+        )));
+    }
+
+    #[test]
+    fn started_terminal_is_read_from_json() {
+        assert_eq!(started_address(r#"{"address":"k3s/w1/t4"}"#), "k3s/w1/t4");
+        assert_eq!(
+            started_address(r#"{"result":{"terminal":"w1/t5"}}"#),
+            "w1/t5"
+        );
+        assert_eq!(started_address("k3s/w1/t6\n"), "k3s/w1/t6");
     }
 
     #[test]
