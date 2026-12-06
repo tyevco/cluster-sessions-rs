@@ -84,6 +84,11 @@ pub struct SessionRecord {
     /// restore it once it is crashed or archived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_slug: Option<String>,
+    /// Claude Code's name for the session, from its transcript: the title
+    /// the user gave it (`/rename`), else its agent name. `csess restore
+    /// --launch` names the terminal after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Build and dependency folders a checkpoint never archives, whatever

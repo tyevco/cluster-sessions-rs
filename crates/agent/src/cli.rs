@@ -88,6 +88,18 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Claude token usage summed over the stored transcripts (subagents
+    /// included) of every session you may see; each reply counts once.
+    Usage {
+        /// Only replies within this long (30m, 12h, 7d).
+        #[arg(long, value_parser = crate::bulk::parse_duration)]
+        since: Option<Duration>,
+        /// Group by repo, model or session.
+        #[arg(long, default_value = "repo")]
+        by: cluster_sessions_proto::UsageGroup,
+        #[arg(long)]
+        json: bool,
+    },
     /// Back up and checkpoint sessions on this pod now (e.g. from a preStop hook).
     Snapshot {
         /// A session id or prefix; left out, every session written to in the
@@ -99,7 +111,17 @@ pub enum Command {
     /// `hc run --on k3s --label herdr-cluster/on=<pod> csess restore <id>`.
     Restore {
         /// A session id, or a unique prefix of one.
-        session_id: String,
+        #[arg(required_unless_present = "crashed")]
+        session_id: Option<String>,
+        /// Instead of one session: every crashed session this pod may
+        /// restore (its own, and its owner's), newest first. With
+        /// --launch it stops at herdr-cluster's session quota; run it
+        /// again later to go on.
+        #[arg(long, conflicts_with_all = ["session_id", "force", "name"])]
+        crashed: bool,
+        /// With --crashed: only sessions active within this long (30m, 12h, 7d).
+        #[arg(long, conflicts_with = "session_id", value_parser = crate::bulk::parse_duration)]
+        since: Option<Duration>,
         /// Refuse unless this is the pod's name (a guard for scripts).
         #[arg(long)]
         target_pod: Option<String>,
@@ -116,6 +138,10 @@ pub enum Command {
         /// Then start `claude --resume` in a new terminal on this pod (`hc run`).
         #[arg(long)]
         launch: bool,
+        /// The terminal's name with --launch. Default: the session's own name
+        /// (its `/rename` title, else its agent name), else `resume-<id>`.
+        #[arg(long, requires = "launch")]
+        name: Option<String>,
     },
 }
 
@@ -166,14 +192,45 @@ pub async fn run(cmd: Command, client: &ClientArgs) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Snapshot { session_id } => snapshot(client, session_id.as_deref()).await,
+        Command::Usage { since, by, json } => {
+            let q = cluster_sessions_proto::UsageQuery {
+                since: since
+                    .map(|d| chrono::Duration::from_std(d).map(|d| Utc::now() - d))
+                    .transpose()?,
+                by,
+            };
+            let report: cluster_sessions_proto::UsageReport =
+                Api::new(client)?.get("/usage", &q).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_usage(&report));
+            }
+            Ok(())
+        }
         Command::Restore {
             session_id,
+            crashed,
+            since,
             target_pod,
             no_git_patch,
             force,
             reassign_owner,
             launch,
+            name,
         } => {
+            if crashed {
+                return restore_all_crashed(
+                    client,
+                    target_pod.as_deref(),
+                    since,
+                    no_git_patch,
+                    reassign_owner,
+                    launch,
+                )
+                .await;
+            }
+            let session_id = session_id.expect("clap requires it without --crashed");
             restore(
                 client,
                 &session_id,
@@ -181,7 +238,7 @@ pub async fn run(cmd: Command, client: &ClientArgs) -> anyhow::Result<()> {
                 no_git_patch,
                 force,
                 reassign_owner,
-                launch,
+                launch.then_some(name),
             )
             .await
         }
@@ -240,6 +297,7 @@ async fn snapshot(client: &ClientArgs, prefix: Option<&str>) -> anyhow::Result<(
 }
 
 /// `csess restore`: runs on the pod the session should come back on.
+/// `launch`: start it, in a terminal of that name if one is given.
 async fn restore(
     client: &ClientArgs,
     prefix: &str,
@@ -247,7 +305,7 @@ async fn restore(
     no_git_patch: bool,
     force: bool,
     reassign_owner: bool,
-    launch: bool,
+    launch: Option<Option<String>>,
 ) -> anyhow::Result<()> {
     let here = client.pod_name().unwrap_or_default();
     if let Some(t) = target_pod {
@@ -280,37 +338,141 @@ async fn restore(
     for s in &report.steps {
         println!("  {s}");
     }
-    let resume = format!(
-        "cd {} && claude --resume {id}",
-        shell_quote(&report.cwd.to_string_lossy())
-    );
-    if launch {
-        let out = std::process::Command::new("hc")
-            .args([
-                "run",
-                "--bg",
-                // `csess restore --launch` is usually itself started with
-                // `hc run`: without this the resumed agent gets SIGHUP the
-                // moment this command exits.
-                "--outlive-parent",
-                "--name",
-                &format!("resume-{}", short(&id)),
-                "--cwd",
-            ])
-            .arg(&report.cwd)
-            .args(["claude", "--resume", &id])
-            .output()?;
-        anyhow::ensure!(
-            out.status.success(),
-            "hc run failed: {}\nstart it yourself: {resume}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        println!("started: {}", String::from_utf8_lossy(&out.stdout).trim());
-    } else {
-        println!("resume it with:\n  {resume}");
+    let resume = resume_command(&report.cwd, &id);
+    match launch {
+        Some(name) => {
+            let name = name.unwrap_or_else(|| terminal_name(report.session_name.as_deref(), &id));
+            match start_resumed(&report.cwd, &id, &name) {
+                Ok(started) => println!("started: {started}"),
+                Err(e) => anyhow::bail!("{e}\nstart it yourself: {resume}"),
+            }
+        }
+        None => println!("resume it with:\n  {resume}"),
     }
     Ok(())
 }
+
+/// `csess restore --crashed`.
+async fn restore_all_crashed(
+    client: &ClientArgs,
+    target_pod: Option<&str>,
+    since: Option<Duration>,
+    no_git_patch: bool,
+    reassign_owner: bool,
+    launch: bool,
+) -> anyhow::Result<()> {
+    let here = client.pod_name().unwrap_or_default();
+    if let Some(t) = target_pod {
+        anyhow::ensure!(t == here, "this is pod {here:?}, not {t:?}");
+    }
+    let config_dir = crate::claude_config_dir()?;
+    let opts = crate::hydrator::RestoreOptions {
+        reassign_owner,
+        ..crate::hydrator::RestoreOptions::from_env(no_git_patch)
+    };
+    let launcher = crate::bulk::HcLauncher;
+    let r = crate::bulk::restore_crashed(
+        client,
+        &here,
+        &config_dir,
+        &opts,
+        since,
+        launch.then_some(&launcher as &dyn crate::bulk::Launcher),
+        Utc::now(),
+    )
+    .await?;
+    print!("{}", format_bulk(&r, launch));
+    if let Some(m) = &r.stopped {
+        anyhow::bail!(
+            "stopped: herdr-cluster is at quota or capacity ({m}); {} crashed session(s) not \
+             restored yet. Run `csess restore --crashed --launch` again when there is room",
+            r.left
+        );
+    }
+    anyhow::ensure!(r.failed.is_empty(), "{} session(s) failed", r.failed.len());
+    Ok(())
+}
+
+fn format_bulk(r: &crate::bulk::BulkReport, launch: bool) -> String {
+    let mut out = String::new();
+    if r.found == 0 && r.started.is_empty() {
+        out.push_str("no crashed sessions to restore\n");
+    }
+    for p in &r.restored {
+        out.push_str(&format!("restored {}  {}\n", short(&p.id), p.name));
+        if !launch {
+            out.push_str(&format!("  resume: {}\n", resume_command(&p.cwd, &p.id)));
+        }
+    }
+    for (id, how) in &r.started {
+        out.push_str(&format!("started  {}  {how}\n", short(id)));
+    }
+    for (id, e) in &r.failed {
+        out.push_str(&format!("failed   {}  {}\n", short(id), one_line(e, 200)));
+    }
+    if !r.pending.is_empty() {
+        out.push_str(&format!(
+            "{} restored session(s) wait to be started{}:\n",
+            r.pending.len(),
+            if launch {
+                " when there is room"
+            } else {
+                " (rerun with --launch)"
+            }
+        ));
+        for p in &r.pending {
+            out.push_str(&format!("  {}\n", resume_command(&p.cwd, &p.id)));
+        }
+    }
+    out.push_str(&format!(
+        "{} found, {} restored, {} started, {} failed{}\n",
+        r.found,
+        r.restored.len(),
+        r.started.len(),
+        r.failed.len(),
+        if r.left > 0 {
+            format!(", {} left for later", r.left)
+        } else {
+            String::new()
+        }
+    ));
+    out
+}
+
+fn resume_command(cwd: &std::path::Path, id: &str) -> String {
+    format!(
+        "cd {} && claude --resume {id}",
+        shell_quote(&cwd.to_string_lossy())
+    )
+}
+
+/// Longest terminal name `csess restore` gives.
+const MAX_TERMINAL_NAME: usize = 48;
+
+/// The terminal name for a resumed session: Claude Code's name for it,
+/// made safe (letters, digits, `.`, `_` and `-`; other runs become one
+/// `-`), else `resume-<id8>`.
+pub fn terminal_name(session_name: Option<&str>, id: &str) -> String {
+    let mut out = String::new();
+    for c in session_name.unwrap_or_default().trim().chars() {
+        if c.is_ascii_alphanumeric() || "._-".contains(c) {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= MAX_TERMINAL_NAME {
+            break;
+        }
+    }
+    let out = out.trim_matches(|c| c == '-' || c == '.');
+    if out.is_empty() {
+        format!("resume-{}", short(id))
+    } else {
+        out.to_owned()
+    }
+}
+
+pub use crate::launch::{LaunchError, start_resumed};
 
 /// Fetches a session from the server and rebuilds it under `config_dir`
 /// (Claude Code's config dir) and at its original working directory.
@@ -459,7 +621,7 @@ fn shell_quote(s: &str) -> String {
 }
 
 /// A small client for the server's query endpoints.
-struct Api {
+pub(crate) struct Api {
     http: reqwest::Client,
     base: String,
     token: Option<String>,
@@ -467,7 +629,7 @@ struct Api {
 }
 
 impl Api {
-    fn new(c: &ClientArgs) -> anyhow::Result<Self> {
+    pub(crate) fn new(c: &ClientArgs) -> anyhow::Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
@@ -558,7 +720,7 @@ impl Api {
         Ok(resp.json().await?)
     }
 
-    async fn list(&self, q: &SessionQuery) -> anyhow::Result<Vec<SessionRecord>> {
+    pub(crate) async fn list(&self, q: &SessionQuery) -> anyhow::Result<Vec<SessionRecord>> {
         self.get("/sessions", q).await
     }
 
@@ -630,6 +792,98 @@ fn one_line(s: &str, max: usize) -> String {
     } else {
         format!("{}…", flat.chars().take(max - 1).collect::<String>())
     }
+}
+
+/// `1234` → `1.2k`, `5600000` → `5.6M`.
+fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{:.1}B", n as f64 / 1e9),
+    }
+}
+
+fn format_usage(r: &cluster_sessions_proto::UsageReport) -> String {
+    use cluster_sessions_proto::{UsageGroup, UsageRow};
+    if r.rows.is_empty() {
+        return "no usage recorded\n".into();
+    }
+    let by = match r.by {
+        UsageGroup::Repo => "REPO",
+        UsageGroup::Model => "MODEL",
+        UsageGroup::Session => "SESSION",
+    };
+    let row = |key: String, u: &UsageRow| -> [String; 8] {
+        [
+            key,
+            u.sessions.to_string(),
+            u.messages.to_string(),
+            tokens(u.input_tokens),
+            tokens(u.output_tokens),
+            tokens(u.cache_creation_input_tokens),
+            tokens(u.cache_read_input_tokens),
+            tokens(u.total_tokens()),
+        ]
+    };
+    let mut cells: Vec<[String; 8]> = r
+        .rows
+        .iter()
+        .map(|u| {
+            let key = match r.by {
+                UsageGroup::Session => match &u.label {
+                    Some(l) => format!("{}  {}", short(&u.key), one_line(l, 40)),
+                    None => short(&u.key).to_owned(),
+                },
+                _ if u.key.is_empty() => "-".into(),
+                _ => u.key.clone(),
+            };
+            row(key, u)
+        })
+        .collect();
+    cells.push(row("TOTAL".into(), &r.total));
+    let head = [
+        by,
+        "SESSIONS",
+        "REPLIES",
+        "INPUT",
+        "OUTPUT",
+        "CACHE-WRITE",
+        "CACHE-READ",
+        "TOTAL",
+    ];
+    let widths: Vec<usize> = (0..8)
+        .map(|i| {
+            cells
+                .iter()
+                .map(|c| c[i].chars().count())
+                .chain([head[i].len()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut out = String::new();
+    let mut line = |c: &[&str]| {
+        let mut l = String::new();
+        for (i, v) in c.iter().enumerate() {
+            let pad = widths[i].saturating_sub(v.chars().count());
+            if i == 0 {
+                l.push_str(v);
+                l.push_str(&" ".repeat(pad));
+            } else {
+                l.push_str("  ");
+                l.push_str(&" ".repeat(pad));
+                l.push_str(v);
+            }
+        }
+        out.push_str(l.trim_end());
+        out.push('\n');
+    };
+    line(&head);
+    for c in &cells {
+        line(&c.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    out
 }
 
 fn format_table(rows: &[SessionRecord], now: DateTime<Utc>) -> String {
@@ -741,6 +995,9 @@ fn format_detail(d: &SessionDetail, now: DateTime<Utc>) -> String {
         "summary",
         one_line(r.summary.as_deref().unwrap_or("-"), 100),
     );
+    if let Some(n) = &r.name {
+        kv("name", one_line(n, 100));
+    }
     kv("cwd", r.cwd.clone());
     kv(
         "pod",
@@ -857,7 +1114,101 @@ mod tests {
             created_at: t,
             last_active_at: t,
             owner_slug: None,
+            name: None,
         }
+    }
+
+    #[derive(clap::Parser, Debug)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: Command,
+    }
+
+    fn parse(args: &[&str]) -> Result<Command, clap::Error> {
+        use clap::Parser;
+        TestCli::try_parse_from(std::iter::once("csess").chain(args.iter().copied())).map(|c| c.cmd)
+    }
+
+    #[test]
+    fn restore_takes_one_id_or_crashed() {
+        use clap::CommandFactory;
+        TestCli::command().debug_assert();
+        assert!(matches!(
+            parse(&["restore", "0d5c"]).unwrap(),
+            Command::Restore {
+                session_id: Some(_),
+                crashed: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["restore", "--crashed", "--since", "2h", "--launch"]).unwrap(),
+            Command::Restore { session_id: None, crashed: true, since: Some(d), launch: true, .. }
+                if d == Duration::from_secs(7200)
+        ));
+        assert!(matches!(
+            parse(&["restore", "0d5c", "--launch", "--name", "fix"]).unwrap(),
+            Command::Restore { name: Some(n), .. } if n == "fix"
+        ));
+        // Neither, both, or flags that make no sense together.
+        assert!(parse(&["restore"]).is_err());
+        assert!(parse(&["restore", "0d5c", "--crashed"]).is_err());
+        assert!(parse(&["restore", "0d5c", "--since", "2h"]).is_err());
+        assert!(parse(&["restore", "--crashed", "--force"]).is_err());
+        assert!(parse(&["restore", "--crashed", "--launch", "--name", "x"]).is_err());
+        assert!(parse(&["restore", "0d5c", "--name", "x"]).is_err());
+        assert!(parse(&["restore", "--crashed", "--since", "soon"]).is_err());
+    }
+
+    #[test]
+    fn usage_table() {
+        use cluster_sessions_proto::{UsageGroup, UsageReport, UsageRow};
+        let row = |key: &str, label: Option<&str>, n: u64| UsageRow {
+            key: key.into(),
+            label: label.map(str::to_owned),
+            sessions: 1,
+            messages: 2,
+            input_tokens: n,
+            output_tokens: 1_500,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 2_000_000,
+        };
+        let r = UsageReport {
+            by: UsageGroup::Session,
+            since: None,
+            rows: vec![row(
+                "0d5c3f1e-7a7b-4c43-9a51-2b8f3c6d9e10",
+                Some("fix the build"),
+                12,
+            )],
+            total: row("", None, 12),
+        };
+        let t = format_usage(&r);
+        let lines: Vec<&str> = t.lines().collect();
+        assert!(lines[0].starts_with("SESSION"), "{t}");
+        assert!(lines[1].starts_with("0d5c3f1e  fix the build"), "{t}");
+        assert!(lines[1].ends_with("2.0M"), "{t}");
+        assert!(lines[2].starts_with("TOTAL"), "{t}");
+        assert!(lines[2].contains("1.5k"), "{t}");
+        assert_eq!(tokens(999), "999");
+        assert_eq!(tokens(1_250_000_000), "1.2B");
+        let empty = UsageReport::default();
+        assert_eq!(format_usage(&empty), "no usage recorded\n");
+    }
+
+    #[test]
+    fn terminal_names_come_from_the_session() {
+        let id = "0d5c3f1e-7a7b-4c43-9a51-2b8f3c6d9e10";
+        assert_eq!(terminal_name(Some("fix-the-build"), id), "fix-the-build");
+        assert_eq!(
+            terminal_name(Some("  Build fixer: v2! "), id),
+            "Build-fixer-v2"
+        );
+        assert_eq!(terminal_name(Some("--../--"), id), "resume-0d5c3f1e");
+        assert_eq!(terminal_name(Some(""), id), "resume-0d5c3f1e");
+        assert_eq!(terminal_name(None, id), "resume-0d5c3f1e");
+        let long = "x".repeat(200);
+        assert_eq!(terminal_name(Some(&long), id).len(), MAX_TERMINAL_NAME);
     }
 
     #[test]

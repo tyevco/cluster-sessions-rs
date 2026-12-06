@@ -121,7 +121,8 @@ async fn world(unpushed_commit: bool) -> World {
     .unwrap();
     let transcript = format!(
         "{{\"type\":\"user\",\"cwd\":\"{cwd}\",\"message\":{{\"content\":\"add b\"}}}}\n\
-         {{\"type\":\"assistant\",\"cwd\":\"{cwd}\",\"message\":{{\"model\":\"m\",\"content\":[{{\"type\":\"text\",\"text\":\"done\"}}]}}}}\n"
+         {{\"type\":\"assistant\",\"cwd\":\"{cwd}\",\"message\":{{\"model\":\"m\",\"content\":[{{\"type\":\"text\",\"text\":\"done\"}}]}}}}\n\
+         {{\"type\":\"agent-name\",\"agentName\":\"add-b\",\"sessionId\":\"{ID}\"}}\n"
     )
     .into_bytes();
     std::fs::write(&path, &transcript).unwrap();
@@ -203,6 +204,8 @@ async fn rebuilds_the_tree_and_transcript_on_a_new_pod() {
     .unwrap();
     assert_eq!(id, ID);
     assert_eq!(report.recovery, None, "{:#?}", report.steps);
+    // Named after the session, for `--launch`'s terminal.
+    assert_eq!(report.session_name.as_deref(), Some("add-b"));
 
     assert_eq!(git(&w.work, &["rev-parse", "HEAD"]), w.head);
     assert_eq!(git(&w.work, &["symbolic-ref", "--short", "HEAD"]), "main");

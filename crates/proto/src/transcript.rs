@@ -10,6 +10,11 @@
 //! | `user` | `message.content` (first prompt, as a fallback summary) |
 //! | `assistant` | `message.model` |
 //! | `ai-title` | `aiTitle` |
+//! | `custom-title` | `customTitle` (the user's `/rename`) |
+//! | `agent-name` | `agentName` |
+//!
+//! [`usage_lines`] reads `message.id`, `message.model` and `message.usage`
+//! from `assistant` lines, sidechains included.
 //!
 //! Every other line, and any line that does not parse, is skipped: the
 //! format changes between builds, and backup must never stop on it.
@@ -36,6 +41,12 @@ pub struct SessionMetaUpdate {
     pub git_branch: Option<String>,
     /// Claude Code's generated title.
     pub title: Option<String>,
+    /// The title the user gave the session (`/rename`).
+    #[serde(default)]
+    pub custom_title: Option<String>,
+    /// The session's agent name (a slug like `fix-the-build`).
+    #[serde(default)]
+    pub agent_name: Option<String>,
     /// The first user prompt, when no title has been seen yet.
     pub first_prompt: Option<String>,
     pub model: Option<String>,
@@ -67,6 +78,18 @@ impl SessionMetaUpdate {
             Some("ai-title") => {
                 if let Some(t) = str_field("aiTitle") {
                     self.title = Some(t);
+                }
+                return;
+            }
+            Some("custom-title") => {
+                if let Some(t) = str_field("customTitle").filter(|t| !t.trim().is_empty()) {
+                    self.custom_title = Some(t);
+                }
+                return;
+            }
+            Some("agent-name") => {
+                if let Some(t) = str_field("agentName").filter(|t| !t.trim().is_empty()) {
+                    self.agent_name = Some(t);
                 }
                 return;
             }
@@ -104,6 +127,57 @@ impl SessionMetaUpdate {
             _ => {}
         }
     }
+}
+
+/// The token usage one assistant line reports. Claude Code writes one line
+/// per content block of a reply, each with the reply's `message.id` and its
+/// usage, so a reply's usage is counted once per `message_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLine {
+    pub message_id: String,
+    pub timestamp: Option<DateTime<Utc>>,
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+}
+
+/// The usage of every assistant line in `chunk` that has a `message.id` and
+/// a `message.usage` (subagent sidechains too). Not deduplicated.
+pub fn usage_lines(chunk: &[u8]) -> Vec<UsageLine> {
+    chunk
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            // Cheap filter before parsing: most lines carry no usage.
+            if !contains(line, b"\"usage\"") {
+                return None;
+            }
+            let v: Value = serde_json::from_slice(line).ok()?;
+            if v.get("type").and_then(Value::as_str) != Some("assistant") {
+                return None;
+            }
+            let m = v.get("message")?;
+            let u = m.get("usage")?.as_object()?;
+            let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+            Some(UsageLine {
+                message_id: m.get("id")?.as_str().filter(|s| !s.is_empty())?.to_owned(),
+                timestamp: v
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(|t| t.parse().ok()),
+                model: m.get("model").and_then(Value::as_str).map(str::to_owned),
+                input_tokens: n("input_tokens"),
+                output_tokens: n("output_tokens"),
+                cache_creation_input_tokens: n("cache_creation_input_tokens"),
+                cache_read_input_tokens: n("cache_read_input_tokens"),
+            })
+        })
+        .collect()
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
 }
 
 /// The text of a user message, trimmed and shortened, or `None` when it is
@@ -154,6 +228,12 @@ mod tests {
             "\n",
             r#"{"type":"ai-title","aiTitle":"Fix the build","sessionId":"s"}"#,
             "\n",
+            r#"{"type":"agent-name","agentName":"fix-the-build","sessionId":"s"}"#,
+            "\n",
+            r#"{"type":"custom-title","customTitle":"build fixer","sessionId":"s"}"#,
+            "\n",
+            r#"{"type":"custom-title","customTitle":"  ","sessionId":"s"}"#,
+            "\n",
         );
         let mut m = SessionMetaUpdate::default();
         m.observe_chunk(lines.as_bytes());
@@ -162,9 +242,46 @@ mod tests {
         assert_eq!(m.git_branch.as_deref(), Some("fix"));
         assert_eq!(m.first_prompt.as_deref(), Some("fix the build"));
         assert_eq!(m.title.as_deref(), Some("Fix the build"));
+        assert_eq!(m.agent_name.as_deref(), Some("fix-the-build"));
+        assert_eq!(m.custom_title.as_deref(), Some("build fixer"));
         assert_eq!(m.model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(m.messages_added, 3);
         assert!(m.last_timestamp.is_some());
+    }
+
+    #[test]
+    fn usage_comes_from_assistant_lines_with_an_id() {
+        let lines = concat!(
+            r#"{"type":"assistant","timestamp":"2026-12-04T17:56:30.000Z","isSidechain":false,"message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":2,"output_tokens":10,"cache_creation_input_tokens":300,"cache_read_input_tokens":4000,"service_tier":"standard"}}}"#,
+            "\n",
+            // A second content block of the same reply: same id, same usage.
+            r#"{"type":"assistant","isSidechain":false,"message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":2,"output_tokens":10}}}"#,
+            "\n",
+            r#"{"type":"assistant","isSidechain":true,"message":{"id":"msg_2","model":"claude-haiku-4-5","usage":{"input_tokens":5,"output_tokens":1}}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"model":"m","usage":{"input_tokens":5}}}"#,
+            "\n",
+            r#"{"type":"user","message":{"id":"msg_3","usage":{"input_tokens":5}}}"#,
+            "\n",
+            "{\"usage\": not json\n",
+        );
+        let u = usage_lines(lines.as_bytes());
+        assert_eq!(u.len(), 3);
+        assert_eq!(
+            u[0],
+            UsageLine {
+                message_id: "msg_1".into(),
+                timestamp: Some("2026-12-04T17:56:30Z".parse().unwrap()),
+                model: Some("claude-opus-5-5".into()),
+                input_tokens: 2,
+                output_tokens: 10,
+                cache_creation_input_tokens: 300,
+                cache_read_input_tokens: 4000,
+            }
+        );
+        assert_eq!(u[1].message_id, "msg_1");
+        assert_eq!(u[2].message_id, "msg_2");
+        assert_eq!(u[2].model.as_deref(), Some("claude-haiku-4-5"));
     }
 
     #[test]

@@ -69,6 +69,10 @@ async fn main() -> anyhow::Result<()> {
         },
         Duration::from_secs(3600),
     ));
+    tokio::spawn(cluster_sessions_server::rescan::run(
+        state.clone(),
+        Duration::from_secs(60),
+    ));
     tokio::spawn(cluster_sessions_server::compaction::run(
         state.clone(),
         Duration::from_secs(600),

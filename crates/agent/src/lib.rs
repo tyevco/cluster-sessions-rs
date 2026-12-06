@@ -4,9 +4,11 @@
 //! Built so far: the transcript scan and the tailer (incremental backup).
 //! Next: git checkpoints, the CLI commands, then the hydrator.
 
+pub mod bulk;
 pub mod cli;
 pub mod git_snap;
 pub mod hydrator;
+pub mod launch;
 pub mod scan;
 pub mod tailer;
 

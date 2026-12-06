@@ -9,6 +9,7 @@ pub mod blob_store;
 pub mod catalog;
 pub mod compaction;
 pub mod config;
+pub mod rescan;
 pub mod retention;
 pub mod server;
 pub mod shutdown;

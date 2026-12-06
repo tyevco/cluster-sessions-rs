@@ -9,9 +9,10 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use cluster_sessions_proto::api::repo_name;
-use cluster_sessions_proto::transcript::SessionMetaUpdate;
+use cluster_sessions_proto::transcript::{SessionMetaUpdate, UsageLine};
 use cluster_sessions_proto::{
-    BackupOffset, GitCheckpoint, SessionQuery, SessionRecord, SessionStatus,
+    BackupOffset, GitCheckpoint, SessionQuery, SessionRecord, SessionStatus, UsageGroup,
+    UsageQuery, UsageRow,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -222,6 +223,25 @@ CREATE TABLE IF NOT EXISTS file_chunks (
 );
 ";
 
+/// Token usage of each assistant reply, by session and `message.id`
+/// (a reply is written as several lines; each field keeps its largest
+/// value). Filled as chunks arrive, and once for sessions stored before it
+/// existed (`sessions.rescanned`).
+const USAGE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS usage (
+    session_id    TEXT NOT NULL,
+    message_id    TEXT NOT NULL,
+    ts            TEXT,
+    model         TEXT,
+    input         INTEGER NOT NULL DEFAULT 0,
+    output        INTEGER NOT NULL DEFAULT 0,
+    cache_create  INTEGER NOT NULL DEFAULT 0,
+    cache_read    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS usage_message ON usage(message_id);
+";
+
 /// Columns added after the first release; each added when missing.
 const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("checkpoints", "bundle_key", "TEXT"),
@@ -232,6 +252,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // The owner slug of the pod that created the session (`NULL`: an
     // unowned pod, or a session from before owners existed).
     ("sessions", "owner_slug", "TEXT"),
+    // Claude Code's names for the session: `/rename` and its agent name.
+    ("sessions", "custom_title", "TEXT"),
+    ("sessions", "agent_name", "TEXT"),
+    // 0: stored before usage and names were read at upload; the server
+    // reads its stored transcript once ([`Catalog::sessions_to_rescan`]).
+    ("sessions", "rescanned", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// A checkpoint retention drops: session, taken_at, and its blob keys.
@@ -253,7 +279,8 @@ pub struct CheckpointBlobs {
 
 const RECORD_COLUMNS: &str = "session_id, pod_name, node_name, cwd, encoded_cwd, repo_remote, \
     branch, head_commit, COALESCE(title, first_prompt), model, message_count, status, \
-    generation, acked_offset, has_dirty_patch, created_at, last_active_at, owner_slug";
+    generation, acked_offset, has_dirty_patch, created_at, last_active_at, owner_slug, \
+    COALESCE(custom_title, agent_name)";
 
 impl Catalog {
     pub fn open(path: &Path) -> Result<Self> {
@@ -269,6 +296,7 @@ impl Catalog {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(FILES_SCHEMA)?;
+        conn.execute_batch(USAGE_SCHEMA)?;
         for (table, column, ty) in ADDED_COLUMNS {
             let has: bool = conn.query_row(
                 &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
@@ -361,9 +389,12 @@ impl Catalog {
         tx.execute(
             "INSERT INTO sessions (session_id, pod_name, node_name, cwd, encoded_cwd, branch,
                  title, first_prompt, model, message_count, status, generation, acked_offset,
-                 created_at, last_active_at, owner_slug)
-             VALUES (?1, ?2, ?3, COALESCE(?4, ''), ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?13, ?14, ?15)
+                 created_at, last_active_at, owner_slug, custom_title, agent_name, rescanned)
+             VALUES (?1, ?2, ?3, COALESCE(?4, ''), ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?12, ?13, ?14, ?15,
+                 ?16, ?17, 1)
              ON CONFLICT(session_id) DO UPDATE SET
+                 custom_title = COALESCE(excluded.custom_title, custom_title),
+                 agent_name = COALESCE(excluded.agent_name, agent_name),
                  owner_slug = COALESCE(owner_slug, excluded.owner_slug),
                  node_name = COALESCE(excluded.node_name, node_name),
                  cwd = COALESCE(?4, cwd),
@@ -394,6 +425,8 @@ impl Catalog {
                 now,
                 active,
                 c.owner_slug,
+                m.custom_title,
+                m.agent_name,
             ],
         )?;
         tx.execute(
@@ -549,21 +582,7 @@ impl Catalog {
             format!("?{}", args.len())
         };
         if let Some(v) = visible_to {
-            let pod = arg(v.pod.into());
-            // `IS` matches NULL to NULL: unowned pods see unowned sessions
-            // (unless owners are required: then only their own).
-            let slug = match v.owner_slug {
-                Some(s) => Some(arg(s.into())),
-                None if v.require_owner => None,
-                None => Some("NULL".into()),
-            };
-            sql += &match slug {
-                Some(slug) => format!(
-                    " AND (pod_name = {pod} OR (status IN ('crashed', 'archived') \
-                     AND owner_slug IS {slug}))"
-                ),
-                None => format!(" AND pod_name = {pod}"),
-            };
+            sql += &visibility_clause(v, &mut arg);
         }
         if let Some(s) = q.status {
             sql += &format!(" AND status = {}", arg(s.as_str().into()));
@@ -1090,6 +1109,7 @@ impl Catalog {
                 );
             }
             for table in [
+                "usage",
                 "chunks",
                 "file_chunks",
                 "session_files",
@@ -1104,6 +1124,142 @@ impl Catalog {
         Ok((ids.len(), keys))
     }
 
+    /// Records the usage lines of a session's transcript or subagent
+    /// transcript. A reply seen again keeps the largest value of each field.
+    pub fn record_usage(&mut self, session_id: &str, lines: &[UsageLine]) -> Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO usage (session_id, message_id, ts, model, input, output, cache_create, cache_read)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(session_id, message_id) DO UPDATE SET
+                     ts = COALESCE(ts, excluded.ts),
+                     model = COALESCE(model, excluded.model),
+                     input = MAX(input, excluded.input),
+                     output = MAX(output, excluded.output),
+                     cache_create = MAX(cache_create, excluded.cache_create),
+                     cache_read = MAX(cache_read, excluded.cache_read)",
+            )?;
+            for u in lines {
+                stmt.execute(params![
+                    session_id,
+                    u.message_id,
+                    u.timestamp
+                        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+                    u.model,
+                    u.input_tokens as i64,
+                    u.output_tokens as i64,
+                    u.cache_creation_input_tokens as i64,
+                    u.cache_read_input_tokens as i64,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Token usage over the sessions `visible_to` may see (see
+    /// [`Catalog::query`]; `None`: every session), grouped. A reply
+    /// (`message.id`) found in several of them counts once.
+    pub fn usage(&self, q: &UsageQuery, visible_to: Option<PodView<'_>>) -> Result<Vec<UsageRow>> {
+        let mut args: Vec<Option<String>> = Vec::new();
+        let mut arg = |v: Option<String>| {
+            args.push(v);
+            format!("?{}", args.len())
+        };
+        let mut filter = String::from("1=1");
+        if let Some(v) = visible_to {
+            filter += &visibility_clause(v, &mut |a| arg(Some(a)));
+        }
+        if let Some(since) = q.since {
+            filter += &format!(
+                " AND u.ts >= {}",
+                arg(Some(
+                    since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                ))
+            );
+        }
+        let (key, label) = match q.by {
+            UsageGroup::Repo => ("COALESCE(s.repo_name, '')", "NULL"),
+            UsageGroup::Model => ("COALESCE(d.model, '')", "NULL"),
+            UsageGroup::Session => (
+                "s.session_id",
+                "COALESCE(s.custom_title, s.agent_name, s.title, s.first_prompt)",
+            ),
+        };
+        // One row per reply over the visible sessions (the first session
+        // it was seen in, by id), then grouped.
+        let sql = format!(
+            "WITH v AS (
+                 SELECT u.* FROM usage u JOIN sessions s ON s.session_id = u.session_id
+                 WHERE {filter}),
+             d AS (
+                 SELECT message_id, MIN(session_id) AS session_id, MAX(model) AS model,
+                     MAX(input) AS input, MAX(output) AS output,
+                     MAX(cache_create) AS cache_create, MAX(cache_read) AS cache_read
+                 FROM v GROUP BY message_id)
+             SELECT {key}, MAX({label}), COUNT(DISTINCT d.session_id), COUNT(*),
+                 SUM(d.input), SUM(d.output), SUM(d.cache_create), SUM(d.cache_read)
+             FROM d JOIN sessions s ON s.session_id = d.session_id
+             GROUP BY 1
+             ORDER BY SUM(d.input + d.output + d.cache_create + d.cache_read) DESC, 1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+            Ok(UsageRow {
+                key: r.get(0)?,
+                label: r.get(1)?,
+                sessions: r.get(2)?,
+                messages: r.get(3)?,
+                input_tokens: r.get::<_, i64>(4)? as u64,
+                output_tokens: r.get::<_, i64>(5)? as u64,
+                cache_creation_input_tokens: r.get::<_, i64>(6)? as u64,
+                cache_read_input_tokens: r.get::<_, i64>(7)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Sessions stored before usage and names were read at upload, whose
+    /// stored transcripts the server reads once.
+    pub fn sessions_to_rescan(&self, limit: u32) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT session_id FROM sessions WHERE rescanned = 0 LIMIT ?1")?;
+        let rows = stmt.query_map([limit], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Ends a session's rescan: names it found (only where none is known
+    /// yet) and the flag.
+    pub fn finish_rescan(&self, session_id: &str, names: &SessionMetaUpdate) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET rescanned = 1,
+                 custom_title = COALESCE(custom_title, ?2),
+                 agent_name = COALESCE(agent_name, ?3)
+             WHERE session_id = ?1",
+            params![session_id, names.custom_title, names.agent_name],
+        )?;
+        Ok(())
+    }
+
+    /// Test helper: makes a session look stored before usage and names were
+    /// read at upload.
+    #[cfg(test)]
+    pub(crate) fn forget_scan(&self, session_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM usage WHERE session_id = ?1", [session_id])?;
+        self.conn.execute(
+            "UPDATE sessions SET rescanned = 0, custom_title = NULL, agent_name = NULL
+             WHERE session_id = ?1",
+            [session_id],
+        )?;
+        Ok(())
+    }
+
     /// Marks every active or idle session on `pod` crashed. Returns how many.
     pub fn mark_pod_crashed(&self, pod: &str) -> Result<usize> {
         Ok(self.conn.execute(
@@ -1111,6 +1267,27 @@ impl Catalog {
              WHERE pod_name = ?1 AND status IN ('active', 'idle')",
             [pod],
         )?)
+    }
+}
+
+/// ` AND ...`: the sessions `v` may see (its own; crashed and archived ones
+/// it [shares](PodView::shares)), over columns of `sessions` (unqualified,
+/// or as `s`). `arg` adds an argument and returns its placeholder.
+fn visibility_clause(v: PodView<'_>, arg: &mut dyn FnMut(String) -> String) -> String {
+    let pod = arg(v.pod.into());
+    // `IS` matches NULL to NULL: unowned pods see unowned sessions
+    // (unless owners are required: then only their own).
+    let slug = match v.owner_slug {
+        Some(s) => Some(arg(s.into())),
+        None if v.require_owner => None,
+        None => Some("NULL".into()),
+    };
+    match slug {
+        Some(slug) => format!(
+            " AND (pod_name = {pod} OR (status IN ('crashed', 'archived') \
+             AND owner_slug IS {slug}))"
+        ),
+        None => format!(" AND pod_name = {pod}"),
     }
 }
 
@@ -1149,6 +1326,7 @@ fn record_from_row(r: &Row<'_>) -> rusqlite::Result<SessionRecord> {
         created_at: time(15)?,
         last_active_at: time(16)?,
         owner_slug: r.get(17)?,
+        name: r.get(18)?,
     })
 }
 
@@ -1219,6 +1397,174 @@ mod tests {
             owner_slug: None,
             now: Utc::now(),
         })
+    }
+
+    fn reply(id: &str, model: &str, input: u64, output: u64, ts: &str) -> UsageLine {
+        UsageLine {
+            message_id: id.into(),
+            timestamp: Some(ts.parse().unwrap()),
+            model: Some(model.into()),
+            input_tokens: input,
+            output_tokens: output,
+            cache_creation_input_tokens: 1,
+            cache_read_input_tokens: 10,
+        }
+    }
+
+    fn new_session(cat: &mut Catalog, id: &str, pod: &str) {
+        cat.commit_chunk(&ChunkCommit {
+            session_id: id,
+            pod_name: pod,
+            node_name: None,
+            encoded_cwd: "-w-app",
+            generation: 0,
+            offset_start: 0,
+            offset_end: 10,
+            blob_key: &format!("k/{id}"),
+            meta: &SessionMetaUpdate {
+                cwd: Some("/w/app".into()),
+                title: Some(format!("title {id}")),
+                ..Default::default()
+            },
+            owner_slug: None,
+            now: Utc::now(),
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn usage_counts_each_reply_once_and_respects_visibility() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        new_session(&mut cat, "a", "p0");
+        new_session(&mut cat, "b", "p1");
+        cat.conn
+            .execute(
+                "UPDATE sessions SET repo_name = 'oxide' WHERE session_id = 'a'",
+                [],
+            )
+            .unwrap();
+        let t1 = "2026-12-01T10:00:00Z";
+        let t2 = "2026-12-03T10:00:00Z";
+        cat.record_usage(
+            "a",
+            &[
+                reply("m1", "opus", 5, 7, t1),
+                // The same reply's next line: largest values win, not a sum.
+                reply("m1", "opus", 5, 9, t1),
+                reply("m2", "haiku", 1, 1, t2),
+            ],
+        )
+        .unwrap();
+        // Seen again later (a re-upload): still once.
+        cat.record_usage("a", &[reply("m1", "opus", 5, 9, t1)])
+            .unwrap();
+        // A fork copied m1 into b, which also has its own reply.
+        cat.record_usage(
+            "b",
+            &[
+                reply("m1", "opus", 5, 9, t1),
+                reply("m3", "opus", 100, 0, t2),
+            ],
+        )
+        .unwrap();
+
+        let q = |by, since: Option<&str>| UsageQuery {
+            by,
+            since: since.map(|s| s.parse().unwrap()),
+        };
+        let by_model = cat.usage(&q(UsageGroup::Model, None), None).unwrap();
+        assert_eq!(by_model.len(), 2);
+        assert_eq!(by_model[0].key, "opus");
+        assert_eq!(by_model[0].messages, 2); // m1 once, m3
+        assert_eq!(by_model[0].input_tokens, 105);
+        assert_eq!(by_model[0].output_tokens, 9);
+        assert_eq!(by_model[0].cache_read_input_tokens, 20);
+        assert_eq!(by_model[1].key, "haiku");
+
+        let by_repo = cat.usage(&q(UsageGroup::Repo, None), None).unwrap();
+        // m1 goes to the first session it is in (a); b keeps m3.
+        assert_eq!(
+            by_repo
+                .iter()
+                .map(|r| (r.key.as_str(), r.messages))
+                .collect::<Vec<_>>(),
+            [("", 1), ("oxide", 2)]
+        );
+
+        let by_session = cat.usage(&q(UsageGroup::Session, Some(t2)), None).unwrap();
+        assert_eq!(by_session.len(), 2);
+        assert_eq!(by_session[0].key, "b");
+        assert_eq!(by_session[0].label.as_deref(), Some("title b"));
+        assert_eq!(by_session[0].messages, 1); // since t2: m3 only
+
+        // Pod p1 sees only b (a is live on p0): m1 counts there now.
+        let view = PodView {
+            pod: "p1",
+            owner_slug: None,
+            require_owner: false,
+        };
+        let mine = cat
+            .usage(&q(UsageGroup::Session, None), Some(view))
+            .unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!((mine[0].key.as_str(), mine[0].messages), ("b", 2));
+        // Once a crashes, an unowned pod shares it.
+        cat.mark_pod_crashed("p0").unwrap();
+        let mine = cat
+            .usage(&q(UsageGroup::Session, None), Some(view))
+            .unwrap();
+        assert_eq!(mine.len(), 2);
+
+        // Deleting a session takes its usage along.
+        cat.conn
+            .execute(
+                "UPDATE sessions SET status = 'archived' WHERE session_id = 'a'",
+                [],
+            )
+            .unwrap();
+        cat.delete_archived(Utc::now() + chrono::Duration::days(1))
+            .unwrap();
+        let left: u64 = cat
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage WHERE session_id = 'a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_session_is_named_by_its_rename_else_its_agent_name() {
+        let mut cat = Catalog::open_in_memory().unwrap();
+        let none = SessionMetaUpdate {
+            cwd: Some("/w/app".into()),
+            ..Default::default()
+        };
+        commit(&mut cat, "p0", 0, 0, 10, &none).unwrap();
+        assert_eq!(cat.get("s").unwrap().unwrap().name, None);
+        let agent = SessionMetaUpdate {
+            agent_name: Some("fix-the-build".into()),
+            ..Default::default()
+        };
+        commit(&mut cat, "p0", 0, 10, 20, &agent).unwrap();
+        assert_eq!(
+            cat.get("s").unwrap().unwrap().name.as_deref(),
+            Some("fix-the-build")
+        );
+        let renamed = SessionMetaUpdate {
+            custom_title: Some("build fixer".into()),
+            ..Default::default()
+        };
+        commit(&mut cat, "p0", 0, 20, 30, &renamed).unwrap();
+        // Later chunks that say nothing keep both.
+        commit(&mut cat, "p0", 0, 30, 40, &none).unwrap();
+        commit(&mut cat, "p0", 0, 40, 50, &agent).unwrap();
+        assert_eq!(
+            cat.get("s").unwrap().unwrap().name.as_deref(),
+            Some("build fixer")
+        );
     }
 
     #[test]
