@@ -10,3 +10,9 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 cluster-sessions-proto = { path = "crates/proto" }
+
+[profile.release]
+# Symbols are ~20% of each binary and nothing in the images reads them
+# (panics still print their message and location). Thin LTO was measured
+# too: no smaller overall, and a slower build.
+strip = true
