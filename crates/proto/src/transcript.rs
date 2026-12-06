@@ -1,0 +1,184 @@
+//! Reading Claude Code transcripts: where a safe upload ends, and what
+//! catalog metadata the new lines carry.
+//!
+//! A transcript is JSON Lines. The fields used here, as written by current
+//! builds (2026-12):
+//!
+//! | `type` | fields read |
+//! |---|---|
+//! | `user`, `assistant`, `system`, `attachment` | `cwd`, `gitBranch`, `timestamp`, `isSidechain` |
+//! | `user` | `message.content` (first prompt, as a fallback summary) |
+//! | `assistant` | `message.model` |
+//! | `ai-title` | `aiTitle` |
+//!
+//! Every other line, and any line that does not parse, is skipped: the
+//! format changes between builds, and backup must never stop on it.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The length of the longest prefix of `buf` that ends on a newline. Only
+/// that much is uploaded, so a line Claude Code is still writing is never
+/// split across chunks.
+pub fn complete_prefix_len(buf: &[u8]) -> usize {
+    buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)
+}
+
+/// Longest summary kept from a first prompt.
+const SUMMARY_MAX_CHARS: usize = 200;
+
+/// Catalog fields learned from new transcript lines. Each field is the latest
+/// value seen; `None` means the lines said nothing about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionMetaUpdate {
+    pub cwd: Option<String>,
+    pub git_branch: Option<String>,
+    /// Claude Code's generated title.
+    pub title: Option<String>,
+    /// The first user prompt, when no title has been seen yet.
+    pub first_prompt: Option<String>,
+    pub model: Option<String>,
+    /// Main-thread user and assistant lines (subagent sidechains excluded).
+    pub messages_added: u64,
+    pub last_timestamp: Option<DateTime<Utc>>,
+}
+
+impl SessionMetaUpdate {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Folds every complete line of `chunk` in.
+    pub fn observe_chunk(&mut self, chunk: &[u8]) {
+        for line in chunk.split(|&b| b == b'\n') {
+            self.observe_line(line);
+        }
+    }
+
+    /// Folds one transcript line in. Blank or unparsable lines are ignored.
+    pub fn observe_line(&mut self, line: &[u8]) {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        let str_field = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
+
+        match v.get("type").and_then(Value::as_str) {
+            Some("ai-title") => {
+                if let Some(t) = str_field("aiTitle") {
+                    self.title = Some(t);
+                }
+                return;
+            }
+            Some("user" | "assistant" | "system" | "attachment") => {}
+            _ => return,
+        }
+        let kind = v["type"].as_str().unwrap_or_default();
+        let sidechain = v.get("isSidechain").and_then(Value::as_bool) == Some(true);
+
+        if let Some(cwd) = str_field("cwd") {
+            self.cwd = Some(cwd);
+        }
+        if let Some(branch) = str_field("gitBranch").filter(|b| !b.is_empty()) {
+            self.git_branch = Some(branch);
+        }
+        if let Some(ts) = str_field("timestamp").and_then(|t| t.parse().ok()) {
+            self.last_timestamp = Some(ts);
+        }
+        if sidechain {
+            return;
+        }
+        match kind {
+            "user" => {
+                self.messages_added += 1;
+                if self.first_prompt.is_none() {
+                    self.first_prompt = prompt_text(&v["message"]["content"]);
+                }
+            }
+            "assistant" => {
+                self.messages_added += 1;
+                if let Some(m) = v["message"]["model"].as_str() {
+                    self.model = Some(m.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The text of a user message, trimmed and shortened, or `None` when it is
+/// only tool results or empty.
+fn prompt_text(content: &Value) -> Option<String> {
+    let text = match content {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|p| p["type"] == "text")
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.chars().take(SUMMARY_MAX_CHARS).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_stops_at_last_newline() {
+        assert_eq!(complete_prefix_len(b""), 0);
+        assert_eq!(complete_prefix_len(b"{\"a\":1"), 0);
+        assert_eq!(complete_prefix_len(b"{}\n{\"a\""), 3);
+        assert_eq!(complete_prefix_len(b"{}\n{}\n"), 6);
+    }
+
+    #[test]
+    fn collects_metadata_and_skips_noise() {
+        let lines = concat!(
+            r#"{"type":"mode","mode":"normal","sessionId":"s"}"#,
+            "\n",
+            "not json\n",
+            r#"{"type":"user","cwd":"/workspace/app","gitBranch":"main","isSidechain":false,"timestamp":"2026-12-04T17:56:30.000Z","message":{"role":"user","content":"  fix the build  "}}"#,
+            "\n",
+            r#"{"type":"assistant","cwd":"/workspace/app","gitBranch":"main","isSidechain":false,"message":{"model":"claude-opus-5-5","content":[]}}"#,
+            "\n",
+            r#"{"type":"user","cwd":"/workspace/app","isSidechain":true,"message":{"content":"subagent prompt"}}"#,
+            "\n",
+            r#"{"type":"user","cwd":"/workspace/app","gitBranch":"fix","isSidechain":false,"message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
+            "\n",
+            r#"{"type":"ai-title","aiTitle":"Fix the build","sessionId":"s"}"#,
+            "\n",
+        );
+        let mut m = SessionMetaUpdate::default();
+        m.observe_chunk(lines.as_bytes());
+
+        assert_eq!(m.cwd.as_deref(), Some("/workspace/app"));
+        assert_eq!(m.git_branch.as_deref(), Some("fix"));
+        assert_eq!(m.first_prompt.as_deref(), Some("fix the build"));
+        assert_eq!(m.title.as_deref(), Some("Fix the build"));
+        assert_eq!(m.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(m.messages_added, 3);
+        assert!(m.last_timestamp.is_some());
+    }
+
+    #[test]
+    fn first_prompt_skips_tool_results_and_is_capped() {
+        let mut m = SessionMetaUpdate::default();
+        m.observe_line(br#"{"type":"user","message":{"content":[{"type":"tool_result"}]}}"#);
+        assert_eq!(m.first_prompt, None);
+        let long = "x".repeat(500);
+        m.observe_line(
+            format!(
+                r#"{{"type":"user","message":{{"content":[{{"type":"text","text":"{long}"}}]}}}}"#
+            )
+            .as_bytes(),
+        );
+        assert_eq!(m.first_prompt.map(|p| p.len()), Some(SUMMARY_MAX_CHARS));
+    }
+}
