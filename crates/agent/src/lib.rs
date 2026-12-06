@@ -8,6 +8,7 @@ pub mod bulk;
 pub mod cli;
 pub mod git_snap;
 pub mod hydrator;
+pub mod launch;
 pub mod scan;
 pub mod tailer;
 

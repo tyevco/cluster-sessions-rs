@@ -126,11 +126,14 @@ Restoring the same session twice is a no-op.
 restores every crashed session this pod may restore (its own, and its
 owner's), newest first. It is idempotent: a restored session belongs to
 this pod and is no longer crashed, so a second run skips it. With
-`--launch` (which runs `hc run --json`), when herdr-cluster's error says
-`kind: "quota"`, `kind: "unavailable"` with `reason: "capacity"`, or
-`kind: "at_capacity"`, it stops (a gone pod, `reason: "offline"`, is only
-that session's failure): the session it had just
-restored is kept in `<claude config>/csess/pending-launch.json` and the rest
+`--launch` it stops when herdr-cluster has no room. In a pod it calls
+`terminal.run` on the pod's cluster `hc` socket itself (`HC_SOCKET`, else
+`HERDR_HC_SOCKET` inside a terminal, as the `hc` shim does), so it sees the
+whole error: `kind` `quota` or `at_capacity`, or `unavailable` with reason
+`capacity` (or none), stop it; `unavailable`/`offline` (a gone pod) is only
+that session's failure. Without a socket it runs `hc run --json`, which drops
+the reason, so any `unavailable` stops it there. When it stops, the session it
+had just restored is kept in `<claude config>/csess/pending-launch.json` and the rest
 stay crashed. The next `--launch` run starts the waiting ones first, then
 goes on. It exits non-zero when it stopped or a session failed.
 
